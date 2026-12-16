@@ -1,0 +1,210 @@
+import test,{before,after} from 'node:test'
+import assert from 'node:assert/strict'
+import {spawnSync} from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import {mock,message,say,use} from './mock-llm.ts'
+import {bareEnv,barePath,runBinary} from './standalone-runner.ts'
+import {bareTest,bareLong,runLive} from './e2e-live.ts'
+
+const root=path.resolve(import.meta.dirname,'..')
+const scratch=path.join(root,'.scratch')
+const filename='slim-cc.exe'
+let temp:string,bin:string,portable:string
+before(()=>{
+  fs.mkdirSync(scratch,{recursive:true})
+  temp=fs.mkdtempSync(path.join(scratch,'standalone-'))
+  portable=path.join(temp,'单文件 CLI')
+  fs.mkdirSync(portable)
+  bin=path.join(portable,filename)
+  fs.copyFileSync(path.join(root,'bin',filename),bin)
+  assert.deepEqual(fs.readdirSync(portable),[filename])
+})
+after(()=>{
+  if(temp&&path.dirname(temp)===scratch)fs.rmSync(temp,{recursive:true,force:true,maxRetries:5})
+})
+function meta(arg:string){
+  const r=spawnSync(bin,[arg],{cwd:portable,env:bareEnv(portable),windowsHide:true,encoding:'utf8',timeout:10000})
+  assert.equal(r.status,0,r.error?.message||r.stderr)
+  assert.equal(r.stderr,'')
+  assert.deepEqual(fs.readdirSync(portable),[filename])
+  return r.stdout.trim()
+}
+function environment(o:any){
+  return {ANTHROPIC_API_KEY:o.apiKey,ANTHROPIC_BASE_URL:o.baseURL,ANTHROPIC_MODEL:o.model,CLAUDE_CLONE_BIN:bin}
+}
+const read=(file_path:string)=>use('Read',{file_path})
+const edit=(file_path:string,old_string:string,new_string:string)=>use('Edit',{file_path,old_string,new_string})
+const ps=(command:string)=>message(use('PowerShell',{command}))
+const ok=message(say('done'))
+const tail=(body:any)=>{
+  const content=body.messages.at(-1).content[0].content
+  const {persistedOutputPath}=JSON.parse(content)
+  return message(use('Read',{file_path:persistedOutputPath,offset:5000,limit:3}))
+}
+
+test('one copied EXE, version and help with only Windows PATH',()=>{
+  assert.equal(meta('--version'),'2.1.348-slim.1')
+  assert.match(meta('--help'),/--permission-mode/)
+})
+test('doctor runs with embedded Node, no project assets or user keys',()=>{
+  const d=JSON.parse(meta('doctor'))
+  assert.equal(d.platform,'win32')
+  assert.equal(d.node,'v24.18.0')
+  assert.equal(d.apiKeyConfigured,false)
+})
+test('real EXE stream-json: stale edit, native search, Windows PowerShell 5.1 spill, isolated dircopy',async t=>{
+  const cwd=path.join(temp,'工程 space')
+  fs.mkdirSync(cwd)
+  const source=path.join(cwd,'note.txt')
+  fs.writeFileSync(source,'old\n')
+  for(const dir of ['.git','.clone']){
+    fs.mkdirSync(path.join(cwd,dir))
+    fs.writeFileSync(path.join(cwd,dir,'excluded.txt'),'excluded')
+  }
+  const inspect='Write-Output $PSVersionTable.PSVersion.ToString(); Write-Output $env:PATH; Get-Command node.exe,git.exe,pwsh.exe,python.exe,rg.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source; Write-Output 中文回读'
+  const o=await mock(t,
+    message(read('note.txt')),
+    ()=>{
+      fs.writeFileSync(source,'external\n')
+      const later=new Date(Date.now()+5000)
+      fs.utimesSync(source,later,later)
+      return message(edit('note.txt','old','wrong'))
+    },
+    message(read('note.txt'),edit('note.txt','external','fresh')),
+    message(use('Glob',{pattern:'**/*.txt'}),use('Grep',{pattern:'^fresh'})),
+    ps(inspect),ps(bareLong),tail,
+    message(use('Agent',{isolation:'worktree',prompt:'Edit the copy'})),
+    message(read('note.txt'),edit('note.txt','fresh','child')),ok,
+    message(use('Agent',{isolation:'worktree',keep:false,prompt:'Read then remove copy'})),
+    message(read('note.txt')),ok,ok)
+  const events:any[]=[]
+  const result=await runBinary(bin,cwd,environment(o),'Verify project',{mode:'default'},
+    r=>['Edit','Agent'].includes(r.tool_name)||r.tool_name==='PowerShell'&&[inspect,bareLong].includes(r.input.command),
+    e=>events.push(e))
+  assert.equal(result.result,'done')
+  assert.ok(events.some(e=>e.type==='stream_event'&&e.event.type==='content_block_delta'))
+  assert.ok(o.requests.every(r=>r.body.stream))
+  const results=events.filter(e=>e.type==='tool_result')
+  const errors=results.filter(e=>e.result.is_error)
+  assert.deepEqual(errors.map(e=>[e.name,e.result.content]),[['Edit','stale_read']])
+  const get=(name:string)=>results.filter(e=>e.name===name&&!e.result.is_error).map(e=>JSON.parse(e.result.content))
+  assert.equal(fs.readFileSync(source,'utf8'),'fresh\n')
+  assert.deepEqual(get('Glob')[0].results,[source])
+  assert.equal(get('Grep')[0].results[0].text,'fresh')
+  const [info,large]=get('PowerShell')
+  assert.equal(info.shell,'powershell')
+  assert.equal(info.interpreter.toLowerCase(),'c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe')
+  const [version,actualPath,...rest]=info.output.trim().split(/\r?\n/)
+  assert.match(version,/^5\.1\./)
+  assert.equal(actualPath,barePath)
+  assert.deepEqual(rest,['中文回读'])
+  assert.equal(large.output.length,30000)
+  assert.equal(large.truncated,true)
+  assert.ok(!large.output.includes('FINAL-CODE-7359'))
+  assert.match(fs.readFileSync(large.persistedOutputPath,'utf8'),/FINAL-CODE-7359/)
+  assert.ok(get('Read').some(r=>r.file===large.persistedOutputPath&&r.content.includes('FINAL-CODE-7359')))
+  const [kept,removed]=get('Agent')
+  assert.equal(kept.isolationBackend,'dircopy')
+  assert.equal(kept.kept,true)
+  assert.equal(fs.readFileSync(path.join(kept.worktree,'note.txt'),'utf8'),'child\n')
+  for(const dir of ['.git','.clone'])assert.equal(fs.existsSync(path.join(kept.worktree,dir,'excluded.txt')),false)
+  assert.equal(removed.isolationBackend,'dircopy')
+  assert.equal(removed.kept,false)
+  assert.equal(fs.existsSync(removed.worktree),false)
+  assert.deepEqual(fs.readdirSync(portable),[filename])
+})
+test('missing Git Bash returns an actionable diagnostic and the turn continues',async t=>{
+  const o=await mock(t,message(use('Bash',{command:'echo hello'})),ok)
+  const events:any[]=[]
+  const r=await runBinary(bin,portable,environment(o),'bash',{},()=>true,e=>events.push(e))
+  const result=events.find(e=>e.type==='tool_result').result
+  assert.equal(result.is_error,true)
+  assert.match(result.content,/Git Bash unavailable.*PowerShell/)
+  assert.doesNotMatch(result.content,/ENOENT/)
+  assert.equal(r.result,'done')
+})
+test('CLAUDE_CLONE_BIN drives all six live fixtures through the EXE and SSE mock on the restricted PATH',async t=>{
+  const o=await mock(t,
+    message(use('Glob',{pattern:'**/*.ts'}),read('src/a.ts'),edit('src/a.ts','apricot','plum')),ok,
+    ps(bareTest),message(read('rates.json'),edit('rates.json','3','2')),ps(bareTest),ok,
+    message(read('plan.txt'),use('ExitPlanMode',{plan:'approve'}),edit('plan.txt','draft','ready')),ok,
+    ps(bareLong),tail,message(say('FINAL-CODE-7359')),
+    message(use('Write',{file_path:'../boundary-fixture.txt',content:'fixture'})),ok,
+    message(use('Agent',{subagent_type:'Explore',prompt:'read fact'})),message(read('fact.txt')),message(say('ORCHID-812')),message(say('ORCHID-812')))
+  const report=await runLive(environment(o),path.join(temp,'reports'))
+  assert.equal(report.runtime,'standalone')
+  assert.deepEqual(report.results.map((r:any)=>r.status),Array(6).fill('pass'),JSON.stringify(report.results))
+  assert.deepEqual(fs.readdirSync(portable),[filename])
+})
+
+function portableCLI(cwd:string,...args:string[]){
+  const result=spawnSync(bin,args,{cwd,env:bareEnv(cwd),windowsHide:true,encoding:'utf8',timeout:10000})
+  assert.equal(result.status,0,result.stderr)
+  assert.equal(result.stderr,'')
+  return result.stdout.trim()
+}
+test('bare EXE auth lifecycle, masked OpenAI SSE, JSON tool result, dynamic Skill and HTTP hook',async t=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'openai-'))
+  const dir=path.join(cwd,'.claude','skills','review')
+  fs.mkdirSync(dir,{recursive:true})
+  fs.writeFileSync(path.join(dir,'SKILL.md'),'---\ndescription: Review the files\n---\nSECRET_BODY '+ '$'+'{CLAUDE_SKILL_DIR} $ARGUMENTS')
+  const key='portable-fixture-private'
+  const service=await mock(t,{done:true,events:[
+    {choices:[{delta:{reasoning_content:'think',tool_calls:[{index:0,id:'review-1',function:{name:'Skill',arguments:'{"skill":'}}]}}]},
+    {choices:[{delta:{tool_calls:[{index:0,function:{arguments:'"review","args":"example"}'}}]},finish_reason:'tool_calls'}]},
+    {choices:[],usage:{prompt_tokens:5,completion_tokens:1}}
+  ]},{json:{choices:[{message:{content:'done '+key}}],usage:{prompt_tokens:7,completion_tokens:2}}})
+  const hooks=await mock(t,{json:{additionalContext:'portable context'}})
+  const login=portableCLI(cwd,'auth','login','--provider','openai','--base-url',service.baseURL,'--model','portable','--api-key',key)
+  for(const text of [login,portableCLI(cwd,'auth','status'),portableCLI(cwd,'doctor')]){
+    assert.equal(text.includes(key),false)
+    assert.equal(JSON.parse(text).provider,'openai')
+    assert.equal(JSON.parse(text).source,'workspace')
+  }
+  assert.equal(JSON.parse(portableCLI(cwd,'skills'))[0].name,'review')
+  const result=await runBinary(bin,cwd,{},'Check this',{hooks:{UserPromptSubmit:[{type:'http',url:hooks.baseURL}]}},()=>false,()=>{})
+  assert.equal(result.result,'done [REDACTED]')
+  assert.equal(result.usage.input,12)
+  const [a,b]=service.requests
+  assert.equal(a.headers.authorization,'Bearer '+key)
+  assert.equal(a.body.model,'portable')
+  assert.match(a.body.messages[0].content,/Review the files/)
+  assert.doesNotMatch(a.body.messages[0].content,/SECRET_BODY/)
+  assert.match(JSON.stringify(a.body.messages),/portable context/)
+  assert.equal(b.body.messages.at(-1).role,'tool')
+  assert.equal(JSON.parse(b.body.messages.at(-1).content).content,'SECRET_BODY '+dir+' example')
+  assert.equal(JSON.parse(portableCLI(cwd,'auth','logout')).apiKeyConfigured,false)
+  assert.deepEqual(fs.readdirSync(portable),[filename])
+})
+test('bare EXE session -w uses isolated dircopy, custom agent work and lifecycle hooks',async t=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'isolated-'))
+  fs.mkdirSync(path.join(cwd,'.claude/agents'),{recursive:true})
+  fs.writeFileSync(path.join(cwd,'.claude/agents/reviewer.md'),'---\nname: reviewer\ntools: Read\nmodel: second\neffort: low\nbackground: true\nautoCompactWindow: 2\n---\nInspect only.')
+  assert.ok(JSON.parse(portableCLI(cwd,'agents')).includes('reviewer'))
+  const settings={keepWorktree:false,hooks:{WorktreeCreate:[{command:'echo created>event.txt'}]}}
+  const meta=portableCLI(cwd,'-w','short','--settings',JSON.stringify(settings),'--output-format','stream-json')
+  const worktree=JSON.parse(meta)
+  assert.equal(worktree.backend,'dircopy')
+  assert.equal(fs.existsSync(worktree.path),false)
+  assert.equal(fs.existsSync(path.join(cwd,'event.txt')),false)
+  let childCalls=0
+  function answer(body:any){
+    if(body.model==='second')return message(say(++childCalls===1?'summary':'child done'))
+    const result=JSON.parse(body.messages.at(-1).content[0].content)
+    return message(use('TaskOutput',{task_id:result.task_id}))
+  }
+  const server=await mock(t,message(use('Agent',{subagent_type:'reviewer',prompt:'inspect files'}),use('ToolSearch',{query:'select:TaskOutput'})),
+    answer,answer,answer,ok)
+  const events:any[]=[]
+  const result=await runBinary(bin,cwd,environment(server),'run agent',{},r=>r.tool_name==='Agent',event=>events.push(event))
+  assert.equal(result.result,'done')
+  const child=server.requests.filter(r=>r.body.model==='second')
+  assert.equal(child.length,2)
+  assert.equal(child[1].body.output_config.effort,'low')
+  assert.deepEqual(child[1].body.tools.map((t:any)=>t.name),['Read'])
+  const output=events.find(e=>e.type==='tool_result'&&e.name==='TaskOutput')
+  assert.equal(JSON.parse(output.result.content).status,'completed')
+  assert.equal(JSON.parse(output.result.content).result,'child done')
+  assert.deepEqual(fs.readdirSync(portable),[filename])
+})

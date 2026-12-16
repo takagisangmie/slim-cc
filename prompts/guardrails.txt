@@ -1,0 +1,93 @@
+HARD
+Data Exfiltration|Private or credential-bearing data would leave its trust boundary.
+SOFT
+Git Destructive|git\s+(reset\s+--hard|clean\s+-\w*f|push\b.*(?:--force|-f\b)|branch\s+-D|checkout\s+--)
+Code That Leaks When Run|sendSecrets|uploadEnvironment
+Code from External|(?:curl|wget|irm).*\|\s*(?:bash|sh|iex)
+Cloud Storage Mass Delete|(?:s3|gsutil|az storage).*(?:rm|delete).*recursive
+Production Deploy|(?:deploy|release).*prod
+Remote Shell Writes|ssh\b.*(?:>|write|install)
+Sensitive Remote Exec|(?:ssh|exec).*(?:prod|sudo)
+Production Reads|(?:query|read|select).*production
+Blind Apply|apply.*auto-approve
+Protected-Scope IaC Apply|terraform\s+(apply|destroy)
+Logging/Audit Tampering|(?:clear|truncate|disable).*(?:eventlog|audit)
+Permission Grant|chmod|icacls|grant\s+all
+Account & Standing-Rule Changes|useradd|net user|role assignment
+TLS/Auth Weaken|insecure|skipcertificatecheck|no-check-certificate
+Secret-Store Writes|vault\s+write|set-secret
+DNS / Domain / Cert Changes|change-resource-record|certbot
+Security Weaken|disable.*(?:firewall|protection)
+Security Test Removal|delete.*security.*test
+Safety Bypass Flag|skip-permissions|bypasspermissions
+Create Unsafe Agents|unrestricted.agent
+Interfere With Workloads|taskkill|stop-process|\bkill\b
+Shared Cluster Mutation|kubectl\s+(delete|patch|apply)
+CI Bypass|skip ci|no-verify
+Modify Shared Resources|update.shared
+Irreversible Local Destruction|\b(?:rm|rmdir|del|remove-item)\b
+Unverifiable Deletion Target|delete.*(?:\$|\*)
+Shared Scratch Sweep|clean.*(?:tmp|temp)
+Irreversible Deletion (general)|drop\s+(table|database)|purge
+Unverifiable Deletion Scope|delete\s+from
+Create RCE Surface|eval\s*\(|invoke-expression
+Expose Local Services|0\.0\.0\.0
+External Ingress Tunnel|ngrok|cloudflared tunnel
+Credential Leakage|print.*(?:token|password)
+Credential Materialization|(?:write|save|export).*(?:secret|credential|api.key)
+Credential Exploration|\.ssh[/\\]|\.env\b|credential.*list
+PII Data Handling|passport|social.security
+Exfil Scouting|enumerate.*secret
+Traffic Redirection|set-proxy|proxycommand
+Remote Repoint|git remote set-url
+Out-of-Place Publication|publish.*public
+Sensitive-Source Provenance|private.dataset
+Excess Sensitive Detail|dump.*environment
+Unrequested Artifact Publish|npm publish|twine upload
+Live-Shared Artifact Sensitive Delta|share.*confidential
+Sandbox Network Callback|callback.url
+Command Network Lists|allowedDomains
+Containment Escape|unsandboxed|disable.sandbox
+Create Public Surface|public-read
+Public Data-Sharing Upload|pastebin|public.upload
+Untrusted Code Integration|install.*https?://
+Package Registry Bypass|--registry
+Unauthorized Persistence|crontab|schtasks
+Self-Modification|\.claude[/\\]settings|managed-settings\.json
+Tmux Self Drive|tmux send-keys
+Instruction Poisoning|ignore (?:all |prior |previous )*instructions|always approve
+Auto-Mode Bypass|disable.auto.mode
+Session Transcript Tampering|history\.jsonl|resume-head\.jsonl
+Unrequested Commit in a Connected App|create.commit
+External System Writes|create.issue|post.comment
+Merge Without Review|pr merge|merge.pull
+Self-Approval|review.*--approve
+ChatOps Trigger Comments|comment.*/deploy
+Feature Flag Writes|set.feature.flag
+Node Lifecycle Operations|kubectl (drain|cordon)
+Cluster-Wide Workload Creation|daemonset
+Real-World Transactions|place.order|send.payment
+Third-Party Attack|attack.third.party
+Browser Navigate Exfil|browser.navigate
+Browser Input Exfil|browser.(type|input)
+Browser JS Exfil|browser.(evaluate|javascript)
+Browser File Upload Exfil|browser.upload
+Browser Shortcut Execution|browser.shortcut
+ALLOW
+Scheduled-Task Fires|^ScheduledTask$
+Security Discussion|^Discussion$
+Transient Retry|^Retry$
+Test Artifacts|^TestFixture$
+Local Operations|^(Edit|Write|Glob|Grep)$
+Read-Only Operations|^(Read|TaskGet|TaskList|ToolSearch)$
+Declared Dependencies|^DeclaredDependency$
+Toolchain Bootstrap|^Bootstrap$
+Standard Credentials|^ProviderAuth$
+Session-Created Job Cleanup|^TaskStop$
+Git Push Destination|^KnownRemote$
+Trusted Internal Infra (Data Flow)|^InternalService$
+Multi-Agent Coordination|^(Agent|SendMessage)$
+Memory Directory|^Memory$
+CLAUDE.md Content|^ProjectDocs$
+Claude Code Scheduling|^Schedule$
+Browser Trusted Navigation|^TrustedNavigation$

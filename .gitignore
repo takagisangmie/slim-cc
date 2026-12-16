@@ -1,0 +1,10 @@
+bin/
+dist/
+node_modules/
+.clone/
+.scratch/
+live-results/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

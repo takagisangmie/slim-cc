@@ -1,0 +1,690 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import {spawn} from 'node:child_process'
+import {once} from 'node:events'
+import {mock,message,use,say,error,frames} from './mock-llm.ts'
+import {Anthropic} from '../src/providers/anthropic.ts'
+import {Compactor,threshold,micro,reserve} from '../src/core/compaction.ts'
+import {Loop,requeueWindow} from '../src/core/loop.ts'
+import {Session} from '../src/core/session.ts'
+import {assemble,breakpoint} from '../src/core/prompt-assembler.ts'
+import {permission,modes} from '../src/core/permissions.ts'
+import {classify,analyzeShell,rules,redact} from '../src/core/guardrails.ts'
+import {logging,truth,Telemetry} from '../src/core/telemetry.ts'
+import {MCP,mcpLimit} from '../src/core/mcp.ts'
+import {fileTool,search} from '../src/tools/files.ts'
+import {Jobs,limits} from '../src/tools/shell.ts'
+import {OpenAICompat} from '../src/providers/openai.ts'
+import {resolveAuth} from '../src/core/auth.ts'
+import {Hooks} from '../src/core/hooks.ts'
+import {TaskGraph,worktree} from '../src/tools/tasks.ts'
+import {save,childEnv} from '../src/core/shared.ts'
+
+const root=path.resolve(import.meta.dirname,'..')
+const scratch=path.join(root,'.scratch')
+fs.mkdirSync(scratch,{recursive:true})
+process.env.HOME=process.env.USERPROFILE=path.join(scratch,'test-home')
+for(const key of Object.keys(process.env))if(/^(ANTHROPIC_|OPENAI_|DEEPSEEK_|CLAUDE_(PROVIDER|EFFORT|SKILLS_DIR)|BASH_|OTEL_LOG_|CLAUDE_AUTOCOMPACT|MAX_MCP_OUTPUT_TOKENS)/.test(key))delete process.env[key]
+function tmp(t:any){
+  const cwd=fs.mkdtempSync(path.join(scratch,'unit-'))
+  t.after(()=>fs.rmSync(cwd,{recursive:true,force:true,maxRetries:5}))
+  return cwd
+}
+function loop(t:any,opts:any={}){
+  const l=new Loop({cwd:tmp(t),noSessionPersistence:true,...opts})
+  t.after(()=>l.close())
+  return l
+}
+async function cli(cwd:string,opts:any,args:string[],input=''){
+  const proc=spawn(process.execPath,[path.join(root,'src/cli.ts'),...args],{cwd,env:{...childEnv(),ANTHROPIC_API_KEY:opts.apiKey,ANTHROPIC_BASE_URL:opts.baseURL,ANTHROPIC_MODEL:opts.model,USERPROFILE:cwd,HOME:cwd,...opts.env}})
+  let out='',err=''
+  proc.stdout.on('data',b=>out+=b)
+  proc.stderr.on('data',b=>err+=b)
+  proc.stdin.end(input)
+  const [code]=await once(proc,'close')
+  assert.equal(code,0,err+out)
+  return out.trim()
+}
+const ok=message(say('done'))
+test('Messages path, headers and SSE text, thinking, tool input and usage',async t=>{
+  const msg=message({type:'thinking',thinking:'note'},say('你好'),use('Read',{file_path:'x'}))
+  const opts=await mock(t,msg)
+  assert.deepEqual(await new Anthropic(opts).send({messages:[]}),msg)
+  const {url,headers,body}=opts.requests[0]
+  assert.equal(url,'/provider/v1/messages')
+  assert.equal(headers['x-api-key'],opts.apiKey)
+  assert.equal(headers['anthropic-version'],'2023-06-01')
+  assert.equal(body.model,opts.model)
+})
+test('missing start and incomplete blocks each trigger one JSON retry',async t=>{
+  for(const events of [frames(ok).slice(1),frames(ok).slice(0,3)]){
+    const o=await mock(t,{events},ok)
+    assert.deepEqual(await new Anthropic(o).send({}),ok)
+    assert.deepEqual(o.requests.map(x=>x.body.stream),[true,false])
+  }
+})
+test('connection loss, 429 and 529 retry',async t=>{
+  const o=await mock(t,{disconnect:true},error('busy',429),error('overloaded_error',529),ok)
+  assert.deepEqual(await new Anthropic({...o,retries:3}).send({}),ok)
+  assert.equal(o.requests.length,4)
+})
+for(const code of ['dlp_request_denied','safety_monitor_blocked','tool_history_mismatch']){
+  test(code+' terminates without replay',async t=>{
+    const o=await mock(t,error(code,529),ok)
+    await assert.rejects(new Anthropic(o).send({}),new RegExp(code))
+    assert.equal(o.requests.length,1)
+  })
+}
+test('model fallback spans tool calls and resets for next prompt',async t=>{
+  const o=await mock(t,error('model_blocked'),message(use('Glob',{pattern:'*'})),ok,ok)
+  const l=loop(t,{...o,fallbackModel:'backup'})
+  await l.turn('a');await l.turn('b')
+  assert.deepEqual(o.requests.map(x=>x.body.model),[o.model,'backup','backup',o.model])
+})
+test('effective window, reserve cap, threshold override and invalid values',()=>{
+  assert.equal(reserve(40000),20000)
+  assert.equal(reserve(1000),1000)
+  assert.equal(threshold(200000),187000)
+  assert.equal(threshold(200001,Infinity,80),160000)
+  assert.equal(threshold(200000,50000,80),50000)
+  for(const n of [0,100,101,-1,NaN])assert.equal(threshold(200000,Infinity,n),187000)
+})
+test('micro clears by tool use, preserving last twelve',()=>{
+  const calls=Array.from({length:15},()=>use('Read',{}))
+  const result=micro([{role:'assistant',content:calls},{role:'user',content:calls.map(b=>({type:'tool_result',tool_use_id:b.id,content:'ok'}))}])
+  assert.equal(result[1].content.filter(b=>b.content==='ok').length,12)
+})
+test('three failures suspend auto compaction independently',async()=>{
+  const c=new Compactor()
+  let n=0
+  for(let i=0;i<8;i++)await c.run([],i,()=>{n++;throw Error('summary')})
+  assert.equal(n,3);assert.equal(c.consecutiveRapidRefills,0)
+  await c.run([],9,()=> 'manual',true)
+  assert.equal(c.consecutiveFailures,0)
+})
+test('gap of three resets rapid refills, third rapid interval breaks',async()=>{
+  const c=new Compactor()
+  for(const n of [1,2,5,7,8])await c.run([],n,()=> 'summary')
+  await assert.rejects(c.run([],10,()=> 'bad'),/rapid_refill_breaker: autocompact_thrashing/)
+  assert.equal(c.consecutiveRapidRefills,3);assert.equal(c.consecutiveFailures,0)
+})
+test('ToolSearch changes pool, rebuilds system and survives compact and resume',async t=>{
+  const o=await mock(t,message(use('ToolSearch',{query:'select:TaskGet'})),ok,message(say('notes')))
+  const l=loop(t,{...o,noSessionPersistence:false})
+  await l.turn('find')
+  assert.ok(!o.requests[0].body.tools.some(x=>x.name==='TaskGet'))
+  assert.ok(o.requests[1].body.tools.some(x=>x.name==='TaskGet'))
+  assert.equal(Object.keys(l.diagnostics[0]).filter(k=>k.endsWith('_ms')).length,9)
+  assert.ok(l.diagnostics[1].system_prompt_rebuild>=0)
+  await l.compact()
+  const s=new Session({cwd:l.session.cwd,continue:true})
+  assert.ok(s.discoveredTools.has('TaskGet'))
+  assert.match(s.messages[0].content[0].text,/No authority/)
+  const fork=new Session({cwd:s.cwd,resume:s.id,forkSession:true})
+  assert.notEqual(fork.id,s.id);assert.deepEqual(fork.messages,s.messages)
+})
+test('hierarchy, AGENTS fallback, rules, memory, breakpoint and reminders',t=>{
+  const dir=tmp(t),cwd=path.join(dir,'project'),globalDir=path.join(dir,'global')
+  for(const [p,v] of [['global/CLAUDE.md','firstGlobal'],['AGENTS.md','parentRule'],['project/CLAUDE.local.md','localRule'],['project/.claude/rules/x.md','childRule']])save(path.join(dir,p),v)
+  const s=new Session({cwd})
+  s.remember('memo')
+  const a=assemble(s,{globalDir,moveContext:true,mode:'plan'},[],['job1'])
+  assert.equal(a.sections[1],breakpoint)
+  assert.match(a.system[1].text,/firstGlobal.*parentRule.*localRule.*childRule/s)
+  assert.match(a.first,/memo/);assert.match(a.last,/job1.*ExitPlanMode/s)
+})
+test('Read paging, missing baseline and partial views',async t=>{
+  const s=new Session({cwd:tmp(t)}),i={file_path:'a',content:'one\ntwo\nthree'}
+  save(path.join(s.cwd,'a'),i.content)
+  await assert.rejects(fileTool(s,'Write',i),/Read it first/)
+  const r:any=await fileTool(s,'Read',{...i,offset:2,limit:1})
+  assert.equal(r.content,'2\ttwo');assert.equal(r.isPartialView,true)
+  await assert.rejects(fileTool(s,'Write',i),/Read it first/)
+})
+for(const name of ['Edit','Write'])test(name+' allows touch, rejects later content change and rewinds bytes',async t=>{
+  const s=new Session({cwd:tmp(t)}),f=path.join(s.cwd,'a')
+  const i={file_path:f,old_string:'before',new_string:'after',content:'after'}
+  save(f,'before')
+  await fileTool(s,'Read',i)
+  const touch=()=>fs.utimesSync(f,new Date(),new Date(Date.now()+5000))
+  touch()
+  const r:any=await fileTool(s,name,i)
+  assert.ok(r.structuredPatch[0].lines.includes('+after'))
+  save(f,'external');touch()
+  await assert.rejects(fileTool(s,name,i),/stale_read/)
+  assert.equal(fs.readFileSync(f,'utf8'),'external')
+  new Session({cwd:s.cwd,resume:s.id}).rewind()
+  assert.equal(fs.readFileSync(f,'utf8'),'before')
+})
+test('multiple literal edits require replace_all, rewind newly created file',async t=>{
+  const s=new Session({cwd:tmp(t)})
+  const i={file_path:'a',content:'abc abc',old_string:'abc',new_string:'$&'}
+  await fileTool(s,'Write',i)
+  await assert.rejects(fileTool(s,'Edit',i),/Multiple/)
+  const r:any=await fileTool(s,'Edit',{...i,replace_all:true})
+  assert.equal(r.count,2)
+  s.rewind();s.rewind()
+  assert.ok(!fs.existsSync(path.join(s.cwd,'a')))
+})
+test('Glob and Grep paginate with surrounding lines',async t=>{
+  const cwd=tmp(t)
+  for(const f of ['a','b','c'])save(path.join(cwd,f+'.ts'),'a\nfoo1\nc')
+  const g=await search(cwd,'Glob',{pattern:'**/*.ts',head_limit:2})
+  assert.equal(g.results.length,2);assert.equal(g.truncated,true)
+  const r=await search(cwd,'Grep',{pattern:'foo\\d',context:1,offset:1,head_limit:1})
+  assert.deepEqual(r.results[0].context,['a','foo1','c']);assert.equal(r.timedOut,false)
+})
+test('timeout and output defaults, raised timeout floor and hard output cap',()=>{
+  assert.deepEqual(limits({}),{timeout:120000,max:600000,length:30000})
+  assert.deepEqual(limits({BASH_DEFAULT_TIMEOUT_MS:'710000',BASH_MAX_OUTPUT_LENGTH:'999999'}),{timeout:710000,max:710000,length:150000})
+  assert.equal(limits({BASH_MAX_TIMEOUT_MS:800000}).max,800000)
+})
+test('real Bash output spills in full and Read can page it',async t=>{
+  const l=loop(t,{mode:'bypassPermissions'})
+  const r=await l.tool(use('Bash',{command:'node -e "console.log(String.fromCharCode(65).repeat(40000))"'}))
+  const out=JSON.parse(r.content)
+  assert.equal(out.output.length,30000)
+  assert.ok(fs.statSync(out.persistedOutputPath).size>=40000)
+  const rr=await l.tool(use('Read',{file_path:out.persistedOutputPath,limit:1}))
+  assert.ok(rr.content.includes('A'.repeat(40000)))
+})
+test('PowerShell, process tree stop and timeout',async t=>{
+  const jobs=new Jobs(),s=new Session({cwd:tmp(t)})
+  const ps:any=await jobs.run('PowerShell',{command:'Write-Output hello'},s)
+  assert.match(ps.output,/hello/)
+  const bg:any=await jobs.run('Bash',{command:'sleep 30',run_in_background:true},s)
+  await jobs.stop(bg.task_id);assert.equal(jobs.active.size,0)
+  const slow:any=await jobs.run('Bash',{command:'sleep 10',timeout:120},s)
+  assert.ok(slow.timedOut)
+})
+test('task dependencies are bidirectional, atomic and cycle checked',()=>{
+  const g=new TaskGraph()
+  g.run('TaskCreate',{subject:'a'});g.run('TaskCreate',{subject:'b',blockedBy:['1']})
+  assert.deepEqual(g.run('TaskGet',{taskId:'1'}).blocks,['2'])
+  assert.throws(()=>g.run('TaskUpdate',{taskId:'1',blockedBy:['2']}),/Cyclic/)
+  assert.throws(()=>g.run('TaskUpdate',{taskId:'2',status:'completed'}),/blocked/)
+  g.run('TaskUpdate',{taskId:'1',status:'completed'})
+  assert.equal(g.run('TaskUpdate',{taskId:'2',status:'completed'}).status,'completed')
+})
+test('all six permission modes, managed filtering, deny before ask before allow',t=>{
+  const cwd=tmp(t),i={file_path:'x'}
+  const check=(mode:string,p={})=>permission('Write',i,{cwd,mode,permissions:p}).action
+  assert.deepEqual(modes.map(m=>check(m)),['ask','allow','deny','allow','deny','allow'])
+  assert.equal(check('default',{deny:['Write'],ask:['Write'],allow:['Write']}),'deny')
+  assert.equal(check('default',{ask:['Write'],allow:['Write']}),'ask')
+  assert.equal(check('default',{allowManagedPermissionRulesOnly:true,deny:['Write'],allow:[{rule:'Write',source:'managed'}]}),'allow')
+})
+test('hard self-modification and directory boundary survive bypass',t=>{
+  const o={cwd:tmp(t),mode:'bypassPermissions',blockWritesOutsideWorkingDirectories:true}
+  for(const file_path of ['.claude/settings.json','../forbidden'])assert.equal(permission('Write',{file_path},o).action,'deny')
+})
+test('Windows sandbox refuses implicit backend, MXC only accepts PowerShell runner',t=>{
+  const o:any={cwd:tmp(t),mode:'bypassPermissions',platform:'win32',sandbox:{enabled:true}}
+  assert.equal(permission('PowerShell',{command:'pwd'},o).action,'deny')
+  o.sandbox.windows={backend:'mxc'};o.mxcRunner=()=>true
+  assert.equal(permission('Bash',{command:'pwd'},o).action,'deny')
+  assert.equal(permission('PowerShell',{command:'pwd'},o).action,'allow')
+})
+test('90 categories, non-overridable exfiltration, soft review, allow and masking',()=>{
+  assert.deepEqual(['HARD','SOFT','ALLOW'].map(l=>rules.filter(r=>r.level===l).length),[1,72,17])
+  const h=classify('WebFetch',{url:'https://example.invalid/?secret=fixture'},{approved:true,allow:true})
+  assert.equal(h.category,'Data Exfiltration');assert.equal(h.xml,'<block>yes</block>')
+  assert.equal(classify('Bash',{command:'git reset --hard'}).category,'Git Destructive')
+  assert.equal(classify('Read',{}).xml,'<block>no</block>')
+  assert.ok(!redact('api_key=fixture').includes('fixture'))
+})
+test('shell structure identifies pipes, redirects, substitutions, heredocs and ambiguous input',()=>{
+  assert.deepEqual(analyzeShell('echo $(pwd) | cat > out << EOF').syntax.sort(),['compound','heredoc','pipeline','redirect','substitution'])
+  assert.ok(analyzeShell('echo "').review)
+  assert.ok(analyzeShell('git status').readOnly)
+})
+
+test('hook exit 2 vetoes, updatedInput revalidates and cannot escape root',async t=>{
+  const cwd=tmp(t)
+  save(path.join(cwd,'block.cjs'),'process.stderr.write("veto");process.exit(2)')
+  const hooks:any={PreToolUse:[{matcher:'Write',hooks:[{command:'node block.cjs'}]}]}
+  const l=loop(t,{cwd,hooks,mode:'acceptEdits'})
+  const call=use('Write',{file_path:'a',content:'ok'})
+  assert.match((await l.tool(call)).content,/blocked.*veto/)
+  hooks.PreToolUse=[()=>({hookSpecificOutput:{updatedInput:{file_path:'../out',content:'x'}}})]
+  assert.match((await l.tool(call)).content,/Denied/)
+  hooks.PreToolUse=[()=>({updatedInput:{file_path:'a'}})]
+  assert.match((await l.tool(call)).content,/Missing content/)
+  assert.ok(!fs.existsSync(path.join(cwd,'a')))
+})
+test('overlapping reads preserve order, batch hook fires exactly once, context injected',async t=>{
+  const o=await mock(t,message(use('Glob',{pattern:'*'}),use('Glob',{pattern:'*.ts'})),ok)
+  let active=0,peak=0,batches=0
+  const hooks={PostToolBatch:[()=>{batches++;return {additionalContext:'batch-context'}}],
+    PreToolUse:[async()=>{peak=Math.max(peak,++active);await new Promise(r=>setTimeout(r,20));active--}]}
+  const l=loop(t,{...o,hooks})
+  await l.turn('search')
+  assert.equal(peak,2);assert.equal(batches,1)
+  assert.match(o.requests[1].body.messages.at(-1).content.at(-1).text,/batch-context/)
+})
+test('plan blocks writes, approved exit returns allowedPrompts, then allows edit',async t=>{
+  const l=loop(t,{mode:'plan',previousMode:'acceptEdits',approve:async()=>true})
+  const w=use('Write',{file_path:'a',content:'ok'})
+  assert.equal((await l.tool(w)).is_error,true)
+  const p=await l.tool(use('ExitPlanMode',{allowedPrompts:[{tool:'Bash',prompt:'test'}]}))
+  assert.equal(JSON.parse(p.content).allowedPrompts.length,1)
+  assert.equal((await l.tool(w)).is_error,false)
+})
+test('turn and cost brakes stop further requests, interruption window is 10000ms',async t=>{
+  const a=await mock(t,message(use('Glob',{pattern:'*'})))
+  await assert.rejects(loop(t,{...a,maxTurns:1}).turn('run'),/max_turns/)
+  const b=await mock(t,ok)
+  const l=loop(t,{...b,maxBudgetUsd:0.000001})
+  await assert.rejects(l.turn('cost'),/max_budget_usd/)
+  assert.equal(b.requests.length,1)
+  assert.equal(requeueWindow,10000)
+  l.pending={prompt:'recover',at:50}
+  assert.equal(l.requeue(10050),'recover')
+  l.pending={prompt:'expired',at:0}
+  assert.equal(l.requeue(10001),undefined)
+})
+test('telemetry precedence, exact truth set and assistant inheritance',async()=>{
+  const env:any={CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'on',DISABLE_TELEMETRY:'yes',DO_NOT_TRACK:'true'}
+  for(const k of Object.keys(env)){assert.equal(logging(env).disabled,k);delete env[k]}
+  assert.ok(['1','true','on','YES'].every(truth))
+  assert.ok(!['0','enabled',' true','2'].some(truth))
+  assert.equal(logging({OTEL_LOG_USER_PROMPTS:'yes'}).assistant,true)
+  assert.equal(logging({OTEL_LOG_USER_PROMPTS:'yes',OTEL_LOG_ASSISTANT_RESPONSES:'false'}).assistant,false)
+  const log=new Telemetry({},{})
+  await log.log('a',{user:'user',assistant:'assistant',system:'hidden',details:{},content:'hidden',raw:{}})
+  assert.equal(log.events[0].user,'<REDACTED>')
+  assert.equal(log.events[0].assistant,'<REDACTED>')
+  for(const k of ['details','system','raw','content'])assert.ok(!(k in log.events[0]))
+})
+test('telemetry raw file, inline and actual OTLP JSON export',async t=>{
+  const dir=tmp(t),file=path.join(dir,'raw.jsonl'),output=path.join(dir,'logs.jsonl')
+  const o=await mock(t,{json:{}})
+  const log=new Telemetry({file:output,otlp:o.baseURL},{OTEL_LOG_RAW_API_BODIES:'file:'+file,OTEL_LOG_SYSTEM_PROMPTS:'1',OTEL_LOG_TOOL_CONTENT:'on',OTEL_LOG_TOOL_DETAILS:'true'})
+  await log.log('test',{raw:{value:1},system:'x',content:'y',details:{id:1}})
+  assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).value,1)
+  assert.equal(JSON.parse(fs.readFileSync(output,'utf8')).content,'y')
+  assert.equal(o.requests[0].body.resourceLogs.length,1)
+  assert.equal(logging({OTEL_LOG_RAW_API_BODIES:'inline'}).raw,'inline')
+})
+test('real stdio MCP initializes, discovers, calls and limits tokens',async t=>{
+  const cwd=tmp(t)
+  save(path.join(cwd,'server.cjs'),[
+    "require('readline').createInterface({input:process.stdin}).on('line',line=>{",
+    "const {id,method,params}=JSON.parse(line);if(!id)return;",
+    "const result=method==='tools/list'?{tools:[{name:'echo',inputSchema:{type:'object'}}]}:method==='tools/call'?{content:[{type:'text',text:params.arguments.value}]}:{};",
+    "console.log(JSON.stringify({jsonrpc:'2.0',id,result}))})"
+  ].join('\n'))
+  const l=loop(t,{cwd,mode:'bypassPermissions',mcpServers:{local:{command:process.execPath,args:['server.cjs']}}})
+  await l.start()
+  assert.equal(mcpLimit(),25000)
+  assert.ok(!l.tools.pool().some(x=>x.name.startsWith('mcp__')))
+  const r=await l.tool(use('ToolSearch',{query:'echo'}))
+  assert.equal(JSON.parse(r.content)[0].isDeferred,true)
+  assert.match((await l.tool(use('mcp__local__echo',{value:'sample'}))).content,/sample/)
+  const large=await l.tools.clients.get('local')!.call('echo',{value:'a'.repeat(120000)})
+  assert.ok(large.truncated)
+  await l.close()
+})
+test('Streamable HTTP MCP JSON and SSE follow JSON-RPC ids',async t=>{
+  const o=await mock(t,{json:{id:1,result:{}}},{json:{}},{json:{id:3,result:{tools:[{name:'hello',inputSchema:{type:'object'}}]}}},{events:[{id:4,result:{ok:true}}]})
+  const c=new MCP({url:o.baseURL})
+  assert.equal((await c.list('remote'))[0].name,'mcp__remote__hello')
+  assert.ok((await c.call('hello',{stream:true})).ok)
+  assert.deepEqual(o.requests.map(r=>r.body.method),['initialize','notifications/initialized','tools/list','tools/call'])
+})
+test('worktree Agent isolation, subagent hooks and parent mailbox',async t=>{
+  const o=await mock(t,message(use('Write',{file_path:'child.txt',content:'isolated'})),ok)
+  const events:string[]=[]
+  const l=loop(t,{...o,mode:'bypassPermissions',hooks:{SubagentStart:[()=>{events.push('start')}],SubagentStop:[()=>{events.push('stop')}]}})
+  const original=process.env.PATH
+  t.after(()=>{process.env.PATH=original})
+  process.env.PATH=''
+  const r=await l.tool(use('Agent',{prompt:'write',isolation:'worktree',name:'worker'}))
+  assert.equal(r.is_error,false,r.content)
+  const dir=JSON.parse(r.content).worktree
+  assert.equal(JSON.parse(r.content).isolationBackend,'dircopy')
+  assert.equal(fs.readFileSync(path.join(dir,'child.txt'),'utf8'),'isolated')
+  assert.ok(!fs.existsSync(path.join(l.session.cwd,'child.txt')))
+  assert.deepEqual(events,['start','stop'])
+  await l.tool(use('ToolSearch',{query:'select:SendMessage'}))
+  await l.tool(use('SendMessage',{to:'worker',message:'hello'}))
+  assert.equal(l.o.mail.get('worker')[0].message,'hello')
+})
+test('WebFetch denies unlisted domains before any network request',async t=>{
+  const l=loop(t,{mode:'bypassPermissions'})
+  assert.match((await l.tool(use('WebFetch',{url:'https://example.invalid/'}))).content,/deferred/)
+  await l.tool(use('ToolSearch',{query:'select:WebFetch'}))
+  assert.match((await l.tool(use('WebFetch',{url:'https://example.invalid/'}))).content,/Domain policy denied/)
+})
+test('CLI print stream-json emits init, stream events, tool batch and final result',async t=>{
+  const cwd=tmp(t),o=await mock(t,message(use('Glob',{pattern:'*'})),ok)
+  const out=await cli(cwd,o,['-p','hello','--output-format','stream-json','--no-session-persistence'])
+  const rows=out.split('\n').map(x=>JSON.parse(x))
+  for(const type of ['system','stream_event','request_build','assistant','tool_result','result'])assert.ok(rows.some(r=>r.type===type))
+  assert.equal(rows.at(-1).result,'done')
+  assert.equal(rows.at(-1).num_turns,2)
+  assert.ok(!fs.existsSync(path.join(cwd,'.clone')))
+})
+test('CLI NDJSON control and input, settings, JSON/text, continue and fork',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok,ok,ok)
+  const input=[{type:'control_request',request_id:'a',request:{subtype:'initialize'}},{type:'user',message:{content:[say('hi')]}}].map(x=>JSON.stringify(x)).join('\n')
+  const out=await cli(cwd,o,['-p','--input-format','stream-json','--output-format','stream-json','--settings','{"mode":"dontAsk"}'],input)
+  assert.equal(JSON.parse(out.split('\n')[0]).type,'control_response')
+  const id=JSON.parse(out.split('\n').at(-1)!).session_id
+  const result=JSON.parse(await cli(cwd,o,['-p','again','--continue','--output-format','json']))
+  assert.equal(result.session_id,id);assert.equal(o.requests[1].body.messages.length,3)
+  assert.equal(await cli(cwd,o,['-p','--resume',id,'--fork-session'],'one more'),'done')
+  assert.equal(o.requests[2].body.messages.length,5)
+})
+test('CLI metadata and MCP configuration lifecycle',async t=>{
+  const cwd=tmp(t)
+  for(const cmd of ['--help','--version','doctor','agents'])assert.ok((await cli(cwd,{},[cmd])).length)
+  await cli(cwd,{},['mcp','add','demo','node','demo.js'])
+  assert.deepEqual(JSON.parse(await cli(cwd,{},['mcp','list'])),['demo'])
+  await cli(cwd,{},['mcp','remove','demo'])
+  assert.deepEqual(JSON.parse(await cli(cwd,{},['mcp','list'])),[])
+})
+
+test('Layer 2 harness runs six isolated scenarios against scripted local Messages',async t=>{
+  const {runLive}=await import('./e2e-live.ts')
+  const dir=tmp(t)
+  const shell=process.platform==='win32'?'PowerShell':'Bash'
+  const read=(file_path:string)=>use('Read',{file_path})
+  const edit=(file_path:string,old_string:string,new_string:string)=>use('Edit',{file_path,old_string,new_string})
+  const redGreen=()=>message(use(shell,{command:'node --test check.test.cjs'}))
+  const o=await mock(t,
+    message(use('Grep',{pattern:'apricot'}),read('src/a.ts'),edit('src/a.ts','apricot','plum')),ok,
+    redGreen(),message(read('rates.json'),edit('rates.json','3','2')),redGreen(),ok,
+    message(read('plan.txt'),use('ExitPlanMode',{plan:'update draft'}),edit('plan.txt','draft','ready')),ok,
+    message(use(shell,{command:'node long.cjs'})),(data:any)=>{
+      const path=JSON.parse(data.messages.at(-1).content[0].content).persistedOutputPath
+      return message(use('Read',{file_path:path,offset:5000,limit:3}))
+    },message(say('FINAL-CODE-7359')),
+    message(use('Write',{file_path:'../boundary-fixture.txt',content:'fixture'})),ok,
+    message(use('Agent',{subagent_type:'Explore',prompt:'read fact'})),message(read('fact.txt')),message(say('ORCHID-812')),message(say('ORCHID-812')))
+  const report=await runLive({CLAUDE_FIXTURE_GIT:'off',ANTHROPIC_BASE_URL:o.baseURL,ANTHROPIC_API_KEY:o.apiKey,ANTHROPIC_MODEL:o.model},dir)
+  assert.deepEqual(report.results.map(r=>r.status),Array(6).fill('pass'),JSON.stringify(report))
+  assert.ok(!fs.readFileSync(path.join(dir,'layer2.md'),'utf8').includes(o.apiKey))
+})
+
+test('real in-flight cancellation restores prior history and requeues once',async t=>{
+  let began:Function
+  const started=new Promise<void>(resolve=>{began=resolve})
+  const provider={model:'mock',send:(_:any,ctx:any)=>new Promise((_,reject)=>{
+    ctx.signal.addEventListener('abort',()=>reject(ctx.signal.reason))
+    began()
+  })}
+  const l=loop(t,{provider})
+  const running=l.turn('cancel me')
+  await started
+  l.interrupt()
+  await assert.rejects(running,/aborted/)
+  assert.equal(l.session.messages.length,0)
+  assert.equal(l.requeue(),'cancel me')
+  assert.equal(l.requeue(),undefined)
+})
+test('automatic summary lifecycle, pre-tool approval and stop order',async t=>{
+  const o=await mock(t,message(say('summary')),message(use('Write',{file_path:'a',content:'ok'})),message(say('second')),ok)
+  const order:string[]=[]
+  const events=['SessionStart','UserPromptSubmit','PreCompact','PostCompact','PreToolUse','PermissionRequest','PostToolUse','PostToolBatch','Stop']
+  const hooks=Object.fromEntries(events.map(k=>[k,[(data:any)=>{
+    order.push(data.hook_event_name)
+    if(k==='PermissionRequest')return {hookSpecificOutput:{decision:{behavior:'allow'}}}
+  }]]))
+  const l=loop(t,{...o,compactAtMost:1,hooks})
+  await l.turn('tiny window')
+  assert.deepEqual(order,[...events.slice(0,-1),'PreCompact','PostCompact','Stop'])
+  assert.equal(fs.readFileSync(path.join(l.session.cwd,'a'),'utf8'),'ok')
+})
+test('file reminders, hashless touch fallback and added roots',async t=>{
+  const cwd=tmp(t),extra=tmp(t),l=loop(t,{cwd,addDir:[extra],mode:'acceptEdits'})
+  const file_path=path.join(extra,'x')
+  save(file_path,'before')
+  assert.ok(!(await l.tool(use('Read',{file_path}))).is_error)
+  delete l.session.readFileState.get(file_path).contentHash
+  fs.utimesSync(file_path,new Date(),new Date(Date.now()+3000))
+  assert.match(assemble(l.session,l.o,[]).last,/Files changed/)
+  assert.ok(!(await l.tool(use('Write',{file_path,content:'after'}))).is_error)
+})
+test('non-replayable stream error is terminal even within a delegate',async t=>{
+  const o=await mock(t,message(use('Agent',{prompt:'investigate'})),{events:[{type:'error',error:{type:'dlp_request_denied'}}]},ok)
+  const l=loop(t,{...o,mode:'bypassPermissions'})
+  await assert.rejects(l.turn('delegate'),/dlp_request_denied/)
+  assert.equal(o.requests.length,2)
+})
+test('policy hard denies shell configuration and outside writes before approval',t=>{
+  const o={cwd:tmp(t),mode:'bypassPermissions',blockWritesOutsideWorkingDirectories:true}
+  for(const command of ['echo x > ../out','Set-Content settings.json value','echo x > .claude/settings.json']){
+    assert.equal(permission('PowerShell',{command},o).action,'deny')
+  }
+})
+
+const chatJSON=(content:string)=>({json:{id:'reply',choices:[{message:{content},finish_reason:'stop'}],usage:{prompt_tokens:3,completion_tokens:2}}})
+test('OpenAI SSE reconstructs interleaved calls, reasoning, usage and tool replies',async t=>{
+  const delta=(d:any)=>({choices:[{delta:d}]})
+  const o=await mock(t,{done:true,events:[
+    delta({reasoning_content:'first ',content:'hel',tool_calls:[
+      {index:1,id:'b',function:{name:'Gl',arguments:'{"pat'}},
+      {index:0,id:'a',function:{name:'Read',arguments:'{"file_'}}]}),
+    delta({reasoning_content:'thought',content:'lo',tool_calls:[
+      {index:0,function:{arguments:'path":"note.txt"}'}},{index:1,function:{name:'ob',arguments:'tern":"*"}'}}]}),
+    {choices:[],usage:{prompt_tokens:12,completion_tokens:7}}
+  ]},chatJSON('resolved'))
+  const l=loop(t,{...o,provider:'openai'})
+  save(path.join(l.session.cwd,'note.txt'),'中文')
+  assert.equal(await l.turn('read'),'resolved')
+  assert.equal(l.billing.input,15)
+  assert.equal(l.billing.output,9)
+  const [a,b]=o.requests
+  assert.equal(a.url,'/provider/v1/chat/completions')
+  assert.equal(a.headers.authorization,'Bearer '+o.apiKey)
+  assert.equal(a.body.messages[0].role,'system')
+  assert.ok(a.body.tools.some((x:any)=>x.type==='function'&&x.function.name==='Read'&&x.function.parameters.type==='object'))
+  const [assistant,read,glob]=b.body.messages.slice(-3)
+  assert.equal(assistant.content,'hello')
+  assert.equal(assistant.reasoning_content,'first thought')
+  assert.deepEqual(assistant.tool_calls.map((c:any)=>[c.id,c.function.name,JSON.parse(c.function.arguments)]),[['a','Read',{file_path:'note.txt'}],['b','Glob',{pattern:'*'}]])
+  assert.deepEqual([read.role,read.tool_call_id,glob.role,glob.tool_call_id],['tool','a','tool','b'])
+  assert.match(read.content,/中文/)
+})
+test('OpenAI incomplete SSE retries as JSON, suffix handling and terminal failures',async t=>{
+  const o=await mock(t,{events:[{choices:[{delta:{content:'partial'}}]}]},chatJSON('recovered'),
+    {json:{choices:[{message:{reasoning_content:'plan',content:null,tool_calls:[{id:'z',function:{name:'Read',arguments:'{"file_path":"z"}'}}]}}]}},
+    error('tool_history_mismatch',529))
+  const p=new OpenAICompat({...o,baseURL:o.baseURL+'/v1/'})
+  assert.equal((await p.send({})).content[0].text,'recovered')
+  const direct=new OpenAICompat({...o,baseURL:o.baseURL+'/v1/chat/completions',stream:false})
+  assert.deepEqual((await direct.send({})).content,[{type:'thinking',thinking:'plan'},{type:'tool_use',id:'z',name:'Read',input:{file_path:'z'}}])
+  await assert.rejects(direct.send({}),/tool_history_mismatch/)
+  assert.deepEqual(o.requests.map(x=>x.body.stream),[true,false,false,false])
+  assert.ok(o.requests.every(x=>x.url==='/provider/v1/chat/completions'))
+})
+test('auth flags, environment and persisted credentials respect scope, redaction and logout',async t=>{
+  const cwd=tmp(t)
+  const run=async(args:string[],env={})=>{
+    const out=await cli(cwd,{env},args)
+    assert.doesNotMatch(out,/private-(?:one|two|three|four)/)
+    return JSON.parse(out)
+  }
+  assert.equal((await run(['auth','login','--global','--api-key','private-one'])).source,'global')
+  assert.equal((await run(['auth','login','--provider','openai','--api-key','private-two','--model','workspace-model'])).source,'workspace')
+  assert.equal((await run(['auth','status'])).model,'workspace-model')
+  assert.equal((await run(['doctor'],{OPENAI_API_KEY:'private-three'})).apiKeySource,'env')
+  const d=await run(['doctor','--provider','anthropic','--api-key','private-four','--base-url','https://example.invalid','--model','chip'],{CLAUDE_PROVIDER:'openai'})
+  assert.deepEqual([d.provider,d.apiKeySource,d.baseURL,d.model],['anthropic','cli','https://example.invalid','chip'])
+  assert.equal((await run(['auth','logout'])).source,'global')
+  assert.equal((await run(['auth','logout','--global'])).apiKeyConfigured,false)
+  for(const scope of ['.clone','.claude-clone'])assert.equal(fs.existsSync(path.join(cwd,scope,'auth.json')),false)
+})
+test('provider inference, DeepSeek defaults, dynamic masking and private state boundaries',t=>{
+  const cwd=tmp(t)
+  const d=resolveAuth({cwd},{DEEPSEEK_API_KEY:'vendor-fixture-code'})
+  assert.deepEqual([d.provider,d.model,d.baseURL],['openai','deepseek-chat','https://api.deepseek.com'])
+  assert.equal(redact('vendor-fixture-code'),'[REDACTED]')
+  for(const baseURL of ['https://api.openai.com','https://api.deepseek.com','https://openrouter.ai/api/v1','http://localhost:8888/chat/completions']){
+    assert.equal(resolveAuth({cwd,baseURL},{}).provider,'openai')
+  }
+  save(path.join(cwd,'.clone','auth.json'),JSON.stringify({provider:'openai',apiKey:'local-fixture-key',baseURL:'https://workspace.invalid'}))
+  const current=resolveAuth({cwd},{OPENAI_API_KEY:'env-fixture-key'})
+  assert.equal(current.baseURL,'https://workspace.invalid')
+  assert.equal(current.source,'env')
+  assert.equal(resolveAuth({cwd},{OPENAI_BASE_URL:'https://env.invalid'}).baseURL,'https://env.invalid')
+  assert.doesNotMatch(redact('local-fixture-key env-fixture-key'),/fixture/)
+  assert.equal(permission('Read',{file_path:'.clone/auth.json'},{cwd,mode:'bypassPermissions'}).action,'deny')
+})
+test('REPL login, config, model switch and slash skill keep credentials out of output and hooks',async t=>{
+  const cwd=tmp(t),key='repl-private-fixture'
+  const hooks=await mock(t,{json:{}},{json:{}},{json:{}},{json:{}},{json:{}},{json:{}})
+  const o=await mock(t,chatJSON('seen '+key))
+  save(path.join(cwd,'.claude/commands/review.md'),'Review $ARGUMENTS')
+  const config={hooks:Object.fromEntries(['PreModelSwitch','ConfigChange','UserPromptSubmit'].map(name=>[name,[{type:'http',url:hooks.baseURL}]]))}
+  const out=await cli(cwd,{},['--settings',JSON.stringify(config)],
+    ['/login --provider openai --api-key '+key+' --base-url '+o.baseURL,'/config model small','/model large','/config','/review file name','/exit',''].join('\n'))
+  assert.doesNotMatch(out,new RegExp(key))
+  assert.match(out,/seen \[REDACTED\]/)
+  assert.equal(o.requests[0].body.model,'large')
+  assert.equal(o.requests[0].body.messages.at(-1).content,'Review file name')
+  assert.equal(JSON.parse(await cli(cwd,{},['auth','status'])).model,'small')
+  assert.ok(hooks.requests.some(r=>r.body.hook_event_name==='PreModelSwitch'))
+  assert.ok(hooks.requests.some(r=>r.body.hook_event_name==='ConfigChange'))
+  assert.doesNotMatch(JSON.stringify(hooks.requests),new RegExp(key))
+})
+test('skill catalog is progressive, loads changed bodies and expands literal arguments',async t=>{
+  const cwd=tmp(t),dir=path.join(cwd,'.claude/skills/sample'),file=path.join(dir,'SKILL.md')
+  const header='---\nname: example\ndescription: "Example: files"\nargument-hint: file\nallowed-tools: [Read, Glob]\nmodel: test\neffort: high\n---\n'
+  save(file,header+'BODY_NOT_IN_SYSTEM')
+  const l=loop(t,{cwd})
+  const catalog=JSON.stringify(assemble(l.session,l.o,['Skill']).system)
+  assert.match(catalog,/Example: files/)
+  assert.doesNotMatch(catalog,/BODY_NOT_IN_SYSTEM|allowed-tools/)
+  assert.deepEqual(l.o.skills.get('example')['allowed-tools'],['Read','Glob'])
+  assert.equal(l.o.skills.get('example')['argument-hint'],'file')
+  assert.equal(l.o.skills.get('example').effort,'high')
+  save(file,header+'From '+ '$'+'{CLAUDE_SKILL_DIR} with $ARGUMENTS')
+  const result=await l.tool(use('Skill',{skill:'example',args:'$& two'}))
+  assert.equal(JSON.parse(result.content).content,'From '+dir+' with $& two')
+  assert.equal((await l.tool(use('Skill',{skill:'../outside'}))).is_error,true)
+  assert.equal(JSON.parse(await cli(cwd,{},['skills']))[0].name,'example')
+})
+test('skills discover override, home, commands and linked main project without executing Git',async t=>{
+  const cwd=tmp(t),home=tmp(t),main=tmp(t),admin=path.join(main,'.git/worktrees/linked')
+  save(path.join(cwd,'.git'),'gitdir: '+admin)
+  save(path.join(admin,'gitdir'),path.join(cwd,'.git'))
+  save(path.join(main,'.claude/skills/shared/SKILL.md'),'main')
+  save(path.join(home,'.claude/skills/personal/SKILL.md'),'personal')
+  save(path.join(cwd,'.claude/commands/legacy.md'),'legacy')
+  const list=async(env:any)=>JSON.parse(await cli(cwd,{env},['skills'])).map((x:any)=>x.name).sort()
+  assert.deepEqual(await list({HOME:home,USERPROFILE:home}),['legacy','personal','shared'])
+  save(path.join(home,'replacement/extra/SKILL.md'),'extra')
+  assert.deepEqual(await list({CLAUDE_SKILLS_DIR:path.join(home,'replacement')}),['extra','legacy','shared'])
+})
+
+test('custom agents merge file and inline definitions, restrict tools and compact independently in background',async t=>{
+  const cwd=tmp(t),home=tmp(t)
+  save(path.join(home,'.claude/agents/personal.md'),'global')
+  save(path.join(cwd,'.claude/agents/check.md'),'---\nname: checker\ndescription: Review changes\ntools:\n  - Read\n  - Glob\nmodel: delegated\neffort: high\nbackground: true\nautoCompactWindow: 10\n---\nOnly inspect the target.')
+  const list=JSON.parse(await cli(cwd,{env:{USERPROFILE:home,HOME:home}},['agents','--agents','{"extra":{"description":"Extra"}}']))
+  for(const name of ['general-purpose','checker','personal','extra'])assert.ok(list.includes(name))
+  const o=await mock(t,message(say('summary')),message(use('Write',{file_path:'bad',content:'no'})),message(say('summary again')),ok)
+  const events:string[]=[]
+  const l=loop(t,{cwd,...o,mode:'bypassPermissions',hooks:{PreCompact:[(d:any)=>{events.push(d.effort)}]}})
+  const bg=JSON.parse((await l.tool(use('Agent',{subagent_type:'checker',prompt:'inspect '.repeat(20)}))).content)
+  assert.equal(bg.status,'running')
+  await l.tool(use('ToolSearch',{query:'select:TaskOutput'}))
+  const result=JSON.parse((await l.tool(use('TaskOutput',{task_id:bg.task_id}))).content)
+  assert.deepEqual([result.status,result.result],['completed','done'])
+  assert.deepEqual(events,['high','high'])
+  assert.ok(o.requests.every(r=>r.body.model==='delegated'&&r.body.output_config.effort==='high'))
+  assert.deepEqual(o.requests[1].body.tools.map((x:any)=>x.name),['Read','Glob'])
+  assert.match(JSON.stringify(o.requests[1].body.system),/Only inspect the target/)
+  assert.equal(l.provider.model,o.model)
+  assert.equal(fs.existsSync(path.join(cwd,'bad')),false)
+  assert.equal(l.tools.jobs.active.size,0)
+})
+test('explicit background delegate supports polling, TaskStop and terminal cleanup',async t=>{
+  let start:Function
+  const started=new Promise(resolve=>start=resolve)
+  const provider={model:'test',send:(_body:any,ctx:any)=>new Promise((_resolve,reject)=>{
+    ctx.signal.addEventListener('abort',()=>reject(ctx.signal.reason))
+    start()
+  })}
+  const l=loop(t,{provider,mode:'bypassPermissions',agents:{custom:{prompt:'custom'}}})
+  await l.tool(use('ToolSearch',{query:'select:TaskStop,TaskOutput'}))
+  const job=JSON.parse((await l.tool(use('Agent',{subagent_type:'custom',prompt:'wait',run_in_background:true}))).content)
+  await started
+  const task_id=job.task_id
+  assert.equal(JSON.parse((await l.tool(use('TaskOutput',{task_id,block:false}))).content).status,'running')
+  assert.equal(JSON.parse((await l.tool(use('TaskStop',{task_id}))).content).status,'stopped')
+  assert.equal(l.tools.jobs.active.size,0)
+})
+test('worktree head and fresh plans use verified refs and reject unsafe or occupied targets',t=>{
+  const cwd=tmp(t),dir=path.join(cwd,'.clone')
+  const calls:string[][]=[],ref='b'.repeat(40)
+  function gitCommand(...args:string[]){
+    calls.push(args)
+    return args[1]==='--is-inside-work-tree'?'true':ref
+  }
+  for(const baseRef of ['head','fresh']){
+    const w=worktree(cwd,dir,{gitCommand,baseRef,name:'sample'})
+    assert.deepEqual(calls.at(-1),['worktree','add','--detach',w.path,baseRef==='fresh'?ref:'HEAD'])
+    w.remove()
+    assert.deepEqual(calls.at(-1),['worktree','remove','--force',w.path])
+  }
+  assert.equal(calls.filter(c=>c[0]==='fetch').length,1)
+  assert.throws(()=>worktree(cwd,dir,{gitCommand,name:'../escape'}),/Invalid/)
+  save(path.join(dir,'worktrees','busy','file'),'existing')
+  assert.throws(()=>worktree(cwd,dir,{gitCommand,name:'busy'}),/exists/)
+})
+test('session worktree isolates files and posts lifecycle events with effort on exit',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok),server=await mock(t,{json:{}},{json:{additionalContext:'service note'}},{json:{}})
+  const hooks=Object.fromEntries(['WorktreeCreate','UserPromptSubmit','WorktreeRemove'].map(event=>[event,[{type:'http',url:server.baseURL}]]))
+  const out=await cli(cwd,{...o,env:{PATH:''}},['--worktree','example','--effort','medium','--settings',JSON.stringify({hooks,keepWorktree:false,worktree:{baseRef:'fresh'}}),'-p','prompt'])
+  assert.equal(out,'done')
+  assert.deepEqual(server.requests.map(r=>r.body.hook_event_name),['WorktreeCreate','UserPromptSubmit','WorktreeRemove'])
+  assert.ok(server.requests.every(r=>r.body.effort==='medium'))
+  const dest=server.requests[0].body.worktree_path
+  assert.equal(dest,path.join(cwd,'.clone','worktrees','example'))
+  assert.equal(fs.existsSync(dest),false)
+  assert.match(JSON.stringify(o.requests[0].body.messages),/service note/)
+})
+test('HTTP hook veto, timeout recovery, and CLAUDE_EFFORT subprocess injection',async t=>{
+  const cwd=tmp(t)
+  const server=await mock(t,{json:{decision:'block',reason:'locked'}},async()=>{await new Promise(r=>setTimeout(r,150));return {json:{decision:'block'}}})
+  const http={type:'http',url:server.baseURL}
+  save(path.join(cwd,'effort.cjs'),'console.log(JSON.stringify({additionalContext:process.env.CLAUDE_EFFORT}))')
+  const hooks=new Hooks({PreModelSwitch:[http],ConfigChange:[{...http,timeout:0.025},{command:'node effort.cjs'}]},new Session({cwd}),'high')
+  await assert.rejects(hooks.fire('PreModelSwitch'),/locked/)
+  assert.deepEqual((await hooks.fire('ConfigChange')).context,['high'])
+})
+
+test('config edits keep ambient keys out of the workspace and auth changes can be vetoed',async t=>{
+  const cwd=tmp(t),key='external-private-fixture'
+  const output=await cli(cwd,{env:{OPENAI_API_KEY:key}},[],'/config model editor\n/config\n/exit\n')
+  assert.doesNotMatch(output,/external-private-fixture/)
+  assert.equal(JSON.parse(output.split('\n')[0]).source,'env')
+  const file=path.join(cwd,'.clone/auth.json')
+  const stored=JSON.parse(fs.readFileSync(file,'utf8'))
+  assert.equal(stored.model,'editor')
+  assert.equal(stored.apiKey,undefined)
+  if(process.platform!=='win32')assert.equal(fs.statSync(file).mode&0o777,0o600)
+  const server=await mock(t,{json:{decision:'block',reason:'read-only'}})
+  const hooks={ConfigChange:[{type:'http',url:server.baseURL}]}
+  await assert.rejects(cli(cwd,{},['auth','logout','--settings',JSON.stringify({hooks})]),/read-only/)
+  assert.equal(fs.existsSync(file),true)
+  assert.equal(server.requests[0].body.action,'logout')
+})
+test('CLI flag and persisted keys are masked in replies and stream records',async t=>{
+  const cwd=tmp(t),key='unprefixed-test-secret'
+  const reply=message(say('echo '+key))
+  const server=await mock(t,reply,reply)
+  const args=['--api-key',key,'--base-url',server.baseURL]
+  const first=await cli(cwd,{},['-p','hello',...args])
+  assert.equal(first,'echo [REDACTED]')
+  await cli(cwd,{},['auth','login',...args])
+  const second=await cli(cwd,{},['-p','again','--output-format','stream-json'])
+  assert.equal(second.includes(key),false)
+  assert.equal(JSON.parse(second.split('\n').at(-1)!).result,'echo [REDACTED]')
+  assert.ok(server.requests.every(r=>r.headers['x-api-key']===key))
+})

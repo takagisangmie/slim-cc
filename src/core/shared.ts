@@ -1,0 +1,49 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import {createHash} from 'node:crypto'
+
+// The SEA linker supplies this lexical binding only inside its bundle.
+declare const __prompts:Readonly<Record<string,string>>
+export function template(name:string){
+  if(typeof __prompts!=='undefined'){
+    if(!Object.hasOwn(__prompts,name))throw Error('Missing bundled prompt '+name)
+    return __prompts[name].trim()
+  }
+  return fs.readFileSync(new URL('../../prompts/'+name, import.meta.url),'utf8').trim()
+}
+
+// Resolve explicit PATH entries only. Windows spawn also searches the cwd.
+export function available(p:string|undefined):p is string{
+  try{return !!p&&path.isAbsolute(p)&&fs.statSync(p).isFile()}
+  catch{return false} // missing tools and inaccessible Windows App aliases
+}
+export function executable(name:string,env=process.env){
+  const filename=process.platform==='win32'?name+'.exe':name
+  const dirs=(env.PATH||env.Path||'').split(path.delimiter).map(d=>d.replace(/^"|"$/g,'')).filter(d=>path.isAbsolute(d))
+  return dirs.map(d=>path.join(d,filename)).find(available)
+}
+export const labels = JSON.parse(template('reminders.json'))
+export const sha = (data:string|Buffer) => createHash('sha256').update(data).digest('hex')
+export const positive = (v:any,d:number) => Number.isSafeInteger(+v) && +v>0 ? +v : d
+export const tokens = (obj:any) => Math.ceil(Buffer.byteLength(JSON.stringify(obj))/4)
+export function canonical(p:string):string {
+  p=path.resolve(p)
+  try { return fs.realpathSync.native(p) }
+  catch(e:any){
+    if(e.code!=='ENOENT'||path.dirname(p)===p||fs.lstatSync(p,{throwIfNoEntry:false})) throw e
+    return path.join(canonical(path.dirname(p)),path.basename(p))
+  }
+}
+export function inside(root:string,p:string){
+  const r=path.relative(root,p)
+  return !path.isAbsolute(r)&&r!=='..'&&!r.startsWith('..'+path.sep)
+}
+export function save(file:string,value:string,append=false){
+  fs.mkdirSync(path.dirname(file),{recursive:true})
+  fs.writeFileSync(file,value,{flag:append?'a':'w',mode:0o600})
+}
+export const line = (file:string,obj:any)=> save(file,JSON.stringify(obj)+'\n',true)
+export const read = (p:string)=>fs.existsSync(p)?fs.readFileSync(p,'utf8'):''
+export const childEnv = ()=>Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(PATH|PATHEXT|SystemRoot|windir|TEMP|TMP|COMSPEC|LANG|TERM|ProgramFiles|PSModulePath|HOME|USERPROFILE)$/i.test(k)))
+export type Message = {role:'user'|'assistant', content:any[]}
+export type Schema = {name:string,description:string,input_schema:any,isDeferred?:boolean}

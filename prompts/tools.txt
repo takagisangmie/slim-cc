@@ -1,0 +1,22 @@
+Read|Read numbered lines from a file, optionally paging from a one-based offset.|file_path! offset:n limit:n
+Edit|Replace an exact string in a file already fully read.|file_path! old_string! new_string! replace_all:b
+Write|Create a file or replace a fully read file.|file_path! content!
+Glob|Find paths matching a glob relative to path. Use ** for nested directories.|pattern! path offset:n head_limit:n
+Grep|Search text using a regular expression.|pattern! path glob context:n -i:b -A:n -B:n -C:n offset:n head_limit:n
+Bash|Execute a Bash command. Timeouts use milliseconds.|command! timeout:n run_in_background:b
+PowerShell|Run a PowerShell command without a profile.|command! timeout:n run_in_background:b
+ToolSearch|Discover additional tools by keyword or select:name. Use discovered tools on the next request.|query! max_results:n
+EnterPlanMode|Switch to read-only research.|
+ExitPlanMode|Submit a plan for human approval before taking action.|plan allowedPrompts:a
+AskUserQuestion|Ask the operator for missing information.|questions:a question
+Skill|Load instructions for a listed skill by name, with optional arguments.|skill! args
+Agent|Delegate to a named custom agent, general-purpose, Explore, Plan or fork. Optional worktree isolation uses Git or a separate copy. Set keep=false to remove the isolated workspace on exit.|prompt! subagent_type name isolation description keep:b run_in_background:b
+SendMessage|Deliver a message to a named agent.|to! message!
+TodoWrite|Replace the current checklist.|todos:a!
+TaskCreate|Create a task with an optional dependency list.|subject! description blockedBy:a blocks:a
+TaskGet|Retrieve a task or background result.|taskId!
+TaskList|List tasks and dependencies.|
+TaskUpdate|Change status, owner or dependencies.|taskId! status subject description owner blocks:a blockedBy:a addBlocks:a addBlockedBy:a
+TaskOutput|Get a background result by id. Wait by default, timeout in milliseconds.|task_id! block:b timeout:n
+TaskStop|Stop a running job by id.|task_id!
+WebFetch|Retrieve a permitted web page.|url! prompt

@@ -1,0 +1,127 @@
+import {spawn,spawnSync} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import {childEnv,positive,save,available,executable} from '../core/shared.ts'
+
+export function limits(env:any=process.env){
+  const timeout=positive(env.BASH_DEFAULT_TIMEOUT_MS,120000)
+  return {timeout,max:Math.max(timeout,positive(env.BASH_MAX_TIMEOUT_MS,600000)),length:Math.min(150000,positive(env.BASH_MAX_OUTPUT_LENGTH,30000))}
+}
+const win=process.platform==='win32'
+const system32=path.join(process.env.SystemRoot||'C:\\Windows','System32')
+const systemPS=path.join(system32,'WindowsPowerShell','v1.0','powershell.exe')
+export function resolveShell(tool:string,env=process.env){
+  if(!win)return {kind:tool==='Bash'?'bash':'pwsh',file:tool==='Bash'?'bash':'pwsh'}
+  if(tool==='Bash'){
+    const dirs=(env.PATH||env.Path||'').split(';').map(p=>p.replace(/^"|"$/g,'')).filter(p=>path.isAbsolute(p))
+    const candidates=[
+      env.CLAUDE_CODE_GIT_BASH_PATH,
+      // System32\bash.exe is the WSL launcher, not a Git Bash installation.
+      ...dirs.filter(p=>path.relative(system32,p)!=='').map(p=>path.join(p,'bash.exe')),
+      ...dirs.filter(p=>/git[\\/](?:cmd|bin)$/i.test(p)).map(p=>path.resolve(p,'../bin/bash.exe')),
+      ...[env.ProgramFiles,env['ProgramFiles(x86)'],env.LOCALAPPDATA&&path.join(env.LOCALAPPDATA,'Programs')]
+        .filter(Boolean).map(p=>path.join(p!,'Git','bin','bash.exe'))
+    ]
+    // Some Windows toolchains ship a BusyBox alias named bash.exe. Probe
+    // compatibility before starting the user's command. Never replay it.
+    const file=candidates.filter(available).find(p=>
+      spawnSync(p,['--noprofile','--norc','-c','test -n "$BASH_VERSION"'],
+        {env:childEnv(),windowsHide:true,stdio:'ignore',timeout:3000}).status===0)
+    if(file)return {kind:'bash',file}
+    throw Error('Git Bash unavailable. Use PowerShell with Windows syntax, or set CLAUDE_CODE_GIT_BASH_PATH to bash.exe.')
+  }
+  const pwsh=executable('pwsh',env)
+  if(pwsh)return {kind:'pwsh',file:pwsh}
+  if(available(systemPS))return {kind:'powershell',file:systemPS}
+  const cmd=path.join(system32,'cmd.exe')
+  if(available(cmd))return {kind:'cmd',file:cmd}
+  throw Error('No PowerShell or Windows command interpreter is installed.')
+}
+export function killTree(child:any){
+  if(!child.pid||child.exitCode!==null||child.signalCode)return
+  if(win)spawnSync(path.join(system32,'taskkill.exe'),['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'})
+  else try{process.kill(-child.pid,'SIGKILL')}catch{child.kill()}
+}
+export class Jobs {
+  active=new Map<string,any>()
+  completed=new Map<string,any>()
+  run(name:string,input:any,s:any,signal?:AbortSignal){
+    const {kind,file:interpreter}=resolveShell(name)
+    const id=randomUUID(),l=limits()
+    // Windows PowerShell 5.1 otherwise writes the host's legacy code page
+    // to the pipe. Both the preview and full output file use UTF-8.
+    const command=kind==='powershell'?'[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '+input.command:input.command
+    const args=kind==='bash'?['--noprofile','--norc','-c',command]:
+      kind==='cmd'?['/d','/s','/c',command]:['-NoLogo','-NoProfile','-NonInteractive','-Command',command]
+    const child=spawn(interpreter,args,
+      {cwd:s.cwd,env:childEnv(),windowsHide:true,detached:!win,stdio:['ignore','pipe','pipe']})
+    const file=path.join(s.dir,'tool-results',id+'.txt')
+    const done=new Promise<any>((resolve,reject)=>{
+      let preview='',size=0,timedOut=false,spilled=false,problem:any
+      const stop=()=>killTree(child)
+      const timer=setTimeout(()=>{timedOut=true;stop()},Math.min(l.max,positive(input.timeout,l.timeout)))
+      signal?.addEventListener('abort',stop,{once:true})
+      for(const stream of [child.stdout,child.stderr]){
+        stream.setEncoding('utf8')
+        stream.on('data',(data:string)=>{
+          try{
+            if(!spilled&&size+data.length>l.length){save(file,preview);spilled=true}
+            if(spilled)save(file,data,true)
+            if(size<l.length)preview+=data.slice(0,l.length-size)
+            size+=data.length
+          }catch(e){problem=e;stop()}
+        })
+      }
+      child.on('error',e=>{problem=e})
+      child.on('close',code=>{
+        clearTimeout(timer)
+        signal?.removeEventListener('abort',stop)
+        this.active.delete(id)
+        const result={id,code,shell:kind,interpreter,timedOut,output:preview,truncated:spilled,
+          ...(kind==='cmd'?{diagnostic:'PowerShell is unavailable. Using cmd.exe syntax.'}:{}),
+          ...(spilled?{persistedOutputPath:file,persistedOutputSize:fs.statSync(file).size,hint:'Use Read with offset and limit to inspect the full output.'}:{})}
+        if(input.run_in_background)this.completed.set(id,problem?{error:problem.message}:result)
+        problem?reject(problem):resolve(result)
+      })
+    })
+    this.active.set(id,{child,done})
+    if(input.run_in_background){done.catch(()=>{});return {task_id:id,status:'running'}}
+    return done
+  }
+  delegate(run:(signal:AbortSignal)=>Promise<any>){
+    const id=randomUUID(),controller=new AbortController()
+    const finish=(data:any)=>{
+      const result={task_id:id,...data}
+      this.active.delete(id)
+      this.completed.set(id,result)
+      return result
+    }
+    const done=Promise.resolve().then(()=>run(controller.signal)).then(
+      value=>finish({...value,status:controller.signal.aborted?'stopped':'completed'}),
+      e=>finish({status:controller.signal.aborted?'stopped':'failed',error:e.message}))
+    this.active.set(id,{controller,done})
+    return {task_id:id,status:'running'}
+  }
+  async output(id:string,block=true,timeout=30000){
+    if(this.completed.has(id))return this.completed.get(id)
+    const job=this.active.get(id)
+    if(!job)throw Error('unknown background task')
+    const pending={task_id:id,status:'running'}
+    if(!block)return pending
+    let timer
+    try{
+      return await Promise.race([job.done,new Promise(resolve=>{
+        timer=setTimeout(()=>resolve(pending),Math.min(600000,Math.max(0,timeout)))
+      })])
+    }finally{clearTimeout(timer)}
+  }
+  async stop(id:string){
+    const job=this.active.get(id)
+    if(!job)throw Error('unknown background task')
+    if(job.controller)job.controller.abort()
+    else killTree(job.child)
+    return job.done
+  }
+  async close(){await Promise.allSettled([...this.active.keys()].map(id=>this.stop(id)))}
+}
