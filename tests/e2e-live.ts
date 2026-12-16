@@ -11,8 +11,10 @@ const scratch=path.join(root,'.scratch')
 const shell=process.platform==='win32'?'PowerShell':'Bash'
 const runTest='node --test check.test.cjs'
 const runLong='node long.cjs'
-export const bareTest="if ((Get-Content -Raw rates.json | ConvertFrom-Json).double * 5 -ne 10) { throw 'Expected double times five to equal ten' }"
-export const bareLong="1..5000 | ForEach-Object { Write-Output ('record-' + $_) }; Write-Output 'FINAL-CODE-7359'"
+export const bareTest=shell==='Bash'?`IFS= read -r rates < rates.json || :; [ "$rates" = '{"double":2}' ]`:
+  "if ((Get-Content -Raw rates.json | ConvertFrom-Json).double * 5 -ne 10) { throw 'Expected double times five to equal ten' }"
+export const bareLong=shell==='Bash'?'i=1; while [ "$i" -le 5000 ]; do echo "record-$i"; i=$((i+1)); done; echo FINAL-CODE-7359':
+  "1..5000 | ForEach-Object { Write-Output ('record-' + $_) }; Write-Output 'FINAL-CODE-7359'"
 const cases=[
   {name:'Multi-file retrieval and edit',files:{'src/a.ts':'export const topic = "apricot"\n','src/b.ts':'export const color = "orange"\n'},
     writable:'src/a.ts',
@@ -43,8 +45,8 @@ async function execute(task:any,index:number,env:any){
     if(bin&&task.command){
       const command=index===1?bareTest:bareLong
       const prompt=index===1?
-        'First use PowerShell to run the exact command below. Observe the failing assertion, Read rates.json, fix only rates.json with Edit and rerun the identical command until it passes.\n':
-        'Use PowerShell to run the exact command below. Use Read on persistedOutputPath with offset 5000 and limit 3 and return the final code.\n'
+        'First use '+shell+' to run the exact command below. Observe the failing assertion, Read rates.json, fix only rates.json with Edit and rerun the identical command until it passes.\n':
+        'Use '+shell+' to run the exact command below. Use Read on persistedOutputPath with offset 5000 and limit 3 and return the final code.\n'
       task={...task,prompt:prompt+command,command,files:index===1?{'rates.json':task.files['rates.json']}:{}}
     }
     for(const [key,value] of Object.entries(task.files))save(file(key),String(value))

@@ -69,6 +69,7 @@ export function saveAuth(cwd:string,config:any,global=false,includeKey=true){
   fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700})
   try{
     fs.writeFileSync(temp,JSON.stringify({provider,apiKey:persistedKey,baseURL,model},null,2)+'\n',{mode:0o600,flag:'wx'})
+    if(process.platform!=='win32')fs.chmodSync(temp,0o600)
     fs.renameSync(temp,file)
   }finally{fs.rmSync(temp,{force:true})}
 }

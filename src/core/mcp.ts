@@ -59,7 +59,7 @@ export class MCP {
     return res.result
   }
   async list(server:string){
-    await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'claude-code-clone',version:'2.1.347'}})
+    await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'slim-cc',version:'2.1.348-slim.2'}})
     await this.rpc('notifications/initialized',{},true)
     const tools:Schema[]=[]
     let cursor

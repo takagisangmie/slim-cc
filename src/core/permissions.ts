@@ -30,7 +30,8 @@ export function permission(name:string,input:any,o:any){
     if(writes&&/(?:^|[\s"'<>\\/])(?:settings(?:\.local)?\.json|managed-settings\.json|policy\.json|\.mcp\.json)\b/i.test(arg))return deny('policy self-modification')
   }
   const sandbox=o.sandbox
-  if(shell&&sandbox?.enabled&&(o.platform||process.platform)==='win32'){
+  if(shell&&sandbox?.enabled){
+    if((o.platform||process.platform)!=='win32')return deny('No Unix sandbox runner configured')
     if(sandbox.windows?.backend!=='mxc')return deny('Windows sandbox backend required')
     if(name==='Bash')return deny('mxc requires PowerShell')
     if(!o.mxcRunner)return deny('mxc runner unavailable')

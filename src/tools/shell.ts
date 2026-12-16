@@ -12,7 +12,16 @@ const win=process.platform==='win32'
 const system32=path.join(process.env.SystemRoot||'C:\\Windows','System32')
 const systemPS=path.join(system32,'WindowsPowerShell','v1.0','powershell.exe')
 export function resolveShell(tool:string,env=process.env){
-  if(!win)return {kind:tool==='Bash'?'bash':'pwsh',file:tool==='Bash'?'bash':'pwsh'}
+  if(!win){
+    if(tool==='Bash'){
+      if(available('/bin/bash'))return {kind:'bash',file:'/bin/bash'}
+      if(available('/bin/sh'))return {kind:'sh',file:'/bin/sh'}
+      throw Error('No executable /bin/bash or /bin/sh')
+    }
+    const file=executable('pwsh',env)
+    if(file)return {kind:'pwsh',file}
+    throw Error('PowerShell unavailable. Use Bash or install pwsh.')
+  }
   if(tool==='Bash'){
     const dirs=(env.PATH||env.Path||'').split(';').map(p=>p.replace(/^"|"$/g,'')).filter(p=>path.isAbsolute(p))
     const candidates=[
@@ -39,9 +48,15 @@ export function resolveShell(tool:string,env=process.env){
   throw Error('No PowerShell or Windows command interpreter is installed.')
 }
 export function killTree(child:any){
-  if(!child.pid||child.exitCode!==null||child.signalCode)return
-  if(win)spawnSync(path.join(system32,'taskkill.exe'),['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'})
-  else try{process.kill(-child.pid,'SIGKILL')}catch{child.kill()}
+  if(!child.pid)return
+  if(!win){
+    // A detached shell can exit while a grandchild keeps its output pipe open.
+    try{process.kill(-child.pid,'SIGKILL')}
+    catch{if(child.exitCode===null&&!child.signalCode)child.kill('SIGKILL')}
+    return
+  }
+  if(child.exitCode!==null||child.signalCode)return
+  spawnSync(path.join(system32,'taskkill.exe'),['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'})
 }
 export class Jobs {
   active=new Map<string,any>()
@@ -53,6 +68,7 @@ export class Jobs {
     // to the pipe. Both the preview and full output file use UTF-8.
     const command=kind==='powershell'?'[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '+input.command:input.command
     const args=kind==='bash'?['--noprofile','--norc','-c',command]:
+      kind==='sh'?['-c',command]:
       kind==='cmd'?['/d','/s','/c',command]:['-NoLogo','-NoProfile','-NonInteractive','-Command',command]
     const child=spawn(interpreter,args,
       {cwd:s.cwd,env:childEnv(),windowsHide:true,detached:!win,stdio:['ignore','pipe','pipe']})

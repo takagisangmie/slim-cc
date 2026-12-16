@@ -14,12 +14,16 @@ export function template(name:string){
 
 // Resolve explicit PATH entries only. Windows spawn also searches the cwd.
 export function available(p:string|undefined):p is string{
-  try{return !!p&&path.isAbsolute(p)&&fs.statSync(p).isFile()}
+  try{
+    if(!p||!path.isAbsolute(p)||!fs.statSync(p).isFile())return false
+    if(process.platform!=='win32')fs.accessSync(p,fs.constants.X_OK)
+    return true
+  }
   catch{return false} // missing tools and inaccessible Windows App aliases
 }
 export function executable(name:string,env=process.env){
   const filename=process.platform==='win32'?name+'.exe':name
-  const dirs=(env.PATH||env.Path||'').split(path.delimiter).map(d=>d.replace(/^"|"$/g,'')).filter(d=>path.isAbsolute(d))
+  const dirs=(env.PATH??(process.platform==='win32'?env.Path:undefined)??'').split(path.delimiter).map(d=>d.replace(/^"|"$/g,'')).filter(d=>path.isAbsolute(d))
   return dirs.map(d=>path.join(d,filename)).find(available)
 }
 export const labels = JSON.parse(template('reminders.json'))
@@ -44,6 +48,6 @@ export function save(file:string,value:string,append=false){
 }
 export const line = (file:string,obj:any)=> save(file,JSON.stringify(obj)+'\n',true)
 export const read = (p:string)=>fs.existsSync(p)?fs.readFileSync(p,'utf8'):''
-export const childEnv = ()=>Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(PATH|PATHEXT|SystemRoot|windir|TEMP|TMP|COMSPEC|LANG|TERM|ProgramFiles|PSModulePath|HOME|USERPROFILE)$/i.test(k)))
+export const childEnv = ()=>Object.fromEntries(Object.entries(process.env).filter(([k])=>/^(PATH|PATHEXT|SystemRoot|windir|TEMP|TMP|TMPDIR|COMSPEC|LANG|TERM|ProgramFiles|PSModulePath|HOME|USERPROFILE)$/i.test(k)))
 export type Message = {role:'user'|'assistant', content:any[]}
 export type Schema = {name:string,description:string,input_schema:any,isDeferred?:boolean}

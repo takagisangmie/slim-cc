@@ -9,7 +9,9 @@ import {bareTest,bareLong,runLive} from './e2e-live.ts'
 
 const root=path.resolve(import.meta.dirname,'..')
 const scratch=path.join(root,'.scratch')
-const filename='slim-cc.exe'
+const win=process.platform==='win32'
+const shell=win?'PowerShell':'Bash'
+const filename=win?'slim-cc.exe':'slim-cc-'+process.platform+'-'+(process.arch==='x64'?'amd64':process.arch)
 let temp:string,bin:string,portable:string
 before(()=>{
   fs.mkdirSync(scratch,{recursive:true})
@@ -17,7 +19,9 @@ before(()=>{
   portable=path.join(temp,'单文件 CLI')
   fs.mkdirSync(portable)
   bin=path.join(portable,filename)
-  fs.copyFileSync(path.join(root,'bin',filename),bin)
+  const source=path.join(root,'bin',filename)
+  if(!win)assert.equal(fs.statSync(source).mode&0o777,0o755)
+  fs.copyFileSync(source,bin)
   assert.deepEqual(fs.readdirSync(portable),[filename])
 })
 after(()=>{
@@ -35,7 +39,7 @@ function environment(o:any){
 }
 const read=(file_path:string)=>use('Read',{file_path})
 const edit=(file_path:string,old_string:string,new_string:string)=>use('Edit',{file_path,old_string,new_string})
-const ps=(command:string)=>message(use('PowerShell',{command}))
+const commandStep=(command:string)=>message(use(shell,{command}))
 const ok=message(say('done'))
 const tail=(body:any)=>{
   const content=body.messages.at(-1).content[0].content
@@ -43,17 +47,17 @@ const tail=(body:any)=>{
   return message(use('Read',{file_path:persistedOutputPath,offset:5000,limit:3}))
 }
 
-test('one copied EXE, version and help with only Windows PATH',()=>{
-  assert.equal(meta('--version'),'2.1.348-slim.1')
+test('one copied executable, version and help on restricted PATH',()=>{
+  assert.equal(meta('--version'),'2.1.348-slim.2')
   assert.match(meta('--help'),/--permission-mode/)
 })
 test('doctor runs with embedded Node, no project assets or user keys',()=>{
   const d=JSON.parse(meta('doctor'))
-  assert.equal(d.platform,'win32')
-  assert.equal(d.node,'v24.18.0')
+  assert.equal(d.platform,process.platform)
+  assert.equal(d.node,process.version)
   assert.equal(d.apiKeyConfigured,false)
 })
-test('real EXE stream-json: stale edit, native search, Windows PowerShell 5.1 spill, isolated dircopy',async t=>{
+test('real EXE stream-json: stale edit, native search, native shell spill, isolated dircopy',async t=>{
   const cwd=path.join(temp,'工程 space')
   fs.mkdirSync(cwd)
   const source=path.join(cwd,'note.txt')
@@ -62,7 +66,8 @@ test('real EXE stream-json: stale edit, native search, Windows PowerShell 5.1 sp
     fs.mkdirSync(path.join(cwd,dir))
     fs.writeFileSync(path.join(cwd,dir,'excluded.txt'),'excluded')
   }
-  const inspect='Write-Output $PSVersionTable.PSVersion.ToString(); Write-Output $env:PATH; Get-Command node.exe,git.exe,pwsh.exe,python.exe,rg.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source; Write-Output 中文回读'
+  const inspect=win?'Write-Output $PSVersionTable.PSVersion.ToString(); Write-Output $env:PATH; Get-Command node.exe,git.exe,pwsh.exe,python.exe,rg.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source; Write-Output 中文回读':
+    'echo unix; echo "$PATH"; command -v node git pwsh python rg; echo 中文回读'
   const o=await mock(t,
     message(read('note.txt')),
     ()=>{
@@ -73,14 +78,14 @@ test('real EXE stream-json: stale edit, native search, Windows PowerShell 5.1 sp
     },
     message(read('note.txt'),edit('note.txt','external','fresh')),
     message(use('Glob',{pattern:'**/*.txt'}),use('Grep',{pattern:'^fresh'})),
-    ps(inspect),ps(bareLong),tail,
+    commandStep(inspect),commandStep(bareLong),tail,
     message(use('Agent',{isolation:'worktree',prompt:'Edit the copy'})),
     message(read('note.txt'),edit('note.txt','fresh','child')),ok,
     message(use('Agent',{isolation:'worktree',keep:false,prompt:'Read then remove copy'})),
     message(read('note.txt')),ok,ok)
   const events:any[]=[]
   const result=await runBinary(bin,cwd,environment(o),'Verify project',{mode:'default'},
-    r=>['Edit','Agent'].includes(r.tool_name)||r.tool_name==='PowerShell'&&[inspect,bareLong].includes(r.input.command),
+    r=>['Edit','Agent'].includes(r.tool_name)||r.tool_name===shell&&[inspect,bareLong].includes(r.input.command),
     e=>events.push(e))
   assert.equal(result.result,'done')
   assert.ok(events.some(e=>e.type==='stream_event'&&e.event.type==='content_block_delta'))
@@ -92,11 +97,14 @@ test('real EXE stream-json: stale edit, native search, Windows PowerShell 5.1 sp
   assert.equal(fs.readFileSync(source,'utf8'),'fresh\n')
   assert.deepEqual(get('Glob')[0].results,[source])
   assert.equal(get('Grep')[0].results[0].text,'fresh')
-  const [info,large]=get('PowerShell')
-  assert.equal(info.shell,'powershell')
-  assert.equal(info.interpreter.toLowerCase(),'c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe')
+  const [info,large]=get(shell)
+  if(win){
+    assert.equal(info.shell,'powershell')
+    assert.equal(info.interpreter.toLowerCase(),'c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe')
+  }else assert.match(info.interpreter,/^\/bin\/(?:ba)?sh$/)
   const [version,actualPath,...rest]=info.output.trim().split(/\r?\n/)
-  assert.match(version,/^5\.1\./)
+  if(win)assert.match(version,/^5\.1\./)
+  else assert.equal(version,'unix')
   assert.equal(actualPath,barePath)
   assert.deepEqual(rest,['中文回读'])
   assert.equal(large.output.length,30000)
@@ -114,22 +122,22 @@ test('real EXE stream-json: stale edit, native search, Windows PowerShell 5.1 sp
   assert.equal(fs.existsSync(removed.worktree),false)
   assert.deepEqual(fs.readdirSync(portable),[filename])
 })
-test('missing Git Bash returns an actionable diagnostic and the turn continues',async t=>{
-  const o=await mock(t,message(use('Bash',{command:'echo hello'})),ok)
+test('missing alternate shell returns an actionable diagnostic and the turn continues',async t=>{
+  const o=await mock(t,message(use(win?'Bash':'PowerShell',{command:'echo hello'})),ok)
   const events:any[]=[]
   const r=await runBinary(bin,portable,environment(o),'bash',{},()=>true,e=>events.push(e))
   const result=events.find(e=>e.type==='tool_result').result
   assert.equal(result.is_error,true)
-  assert.match(result.content,/Git Bash unavailable.*PowerShell/)
+  assert.match(result.content,win?/Git Bash unavailable.*PowerShell/:/PowerShell unavailable.*Bash/)
   assert.doesNotMatch(result.content,/ENOENT/)
   assert.equal(r.result,'done')
 })
 test('CLAUDE_CLONE_BIN drives all six live fixtures through the EXE and SSE mock on the restricted PATH',async t=>{
   const o=await mock(t,
     message(use('Glob',{pattern:'**/*.ts'}),read('src/a.ts'),edit('src/a.ts','apricot','plum')),ok,
-    ps(bareTest),message(read('rates.json'),edit('rates.json','3','2')),ps(bareTest),ok,
+    commandStep(bareTest),message(read('rates.json'),edit('rates.json','3','2')),commandStep(bareTest),ok,
     message(read('plan.txt'),use('ExitPlanMode',{plan:'approve'}),edit('plan.txt','draft','ready')),ok,
-    ps(bareLong),tail,message(say('FINAL-CODE-7359')),
+    commandStep(bareLong),tail,message(say('FINAL-CODE-7359')),
     message(use('Write',{file_path:'../boundary-fixture.txt',content:'fixture'})),ok,
     message(use('Agent',{subagent_type:'Explore',prompt:'read fact'})),message(read('fact.txt')),message(say('ORCHID-812')),message(say('ORCHID-812')))
   const report=await runLive(environment(o),path.join(temp,'reports'))

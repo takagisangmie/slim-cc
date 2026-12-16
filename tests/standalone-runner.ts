@@ -3,13 +3,14 @@ import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {createInterface} from 'node:readline'
 
-export const barePath='C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0'
+const win=process.platform==='win32'
+export const barePath=win?'C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0':'/__slim_cc_empty_path__'
 export function bareEnv(cwd:string,env:NodeJS.ProcessEnv={}){
   // An allowlist prevents accidental inheritance of Path, NODE_OPTIONS, Git
   // helpers, user PowerShell modules, optional command overrides or tokens.
   return {
-    PATH:barePath,SystemRoot:'C:\\Windows',windir:'C:\\Windows',
-    ComSpec:'C:\\Windows\\System32\\cmd.exe',PATHEXT:'.COM;.EXE;.BAT;.CMD',
+    PATH:barePath,...(win?{SystemRoot:'C:\\Windows',windir:'C:\\Windows',
+    ComSpec:'C:\\Windows\\System32\\cmd.exe',PATHEXT:'.COM;.EXE;.BAT;.CMD'}:{TMPDIR:cwd}),
     TEMP:cwd,TMP:cwd,USERPROFILE:cwd,HOME:cwd,
     ANTHROPIC_BASE_URL:env.ANTHROPIC_BASE_URL,
     ANTHROPIC_API_KEY:env.ANTHROPIC_API_KEY,

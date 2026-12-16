@@ -1,8 +1,8 @@
 # Third-Party Notices
 
-This repository contains zero npm dependencies.
+The CLI has no npm runtime dependencies. Linux and macOS builds use [postject](https://github.com/nodejs/postject) as a build-time injection tool.
 
-When packaged into a standalone Windows x64 Single Executable Application (`slim-cc.exe`), the binary embeds:
+The standalone Windows, Linux and macOS executables embed the following runtime.
 
 1. **Node.js Runtime (v24.x)**
    - License: MIT License (with bundled V8, libuv, OpenSSL, etc.)

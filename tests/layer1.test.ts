@@ -15,13 +15,14 @@ import {classify,analyzeShell,rules,redact} from '../src/core/guardrails.ts'
 import {logging,truth,Telemetry} from '../src/core/telemetry.ts'
 import {MCP,mcpLimit} from '../src/core/mcp.ts'
 import {fileTool,search} from '../src/tools/files.ts'
-import {Jobs,limits} from '../src/tools/shell.ts'
+import {Jobs,limits,resolveShell} from '../src/tools/shell.ts'
 import {OpenAICompat} from '../src/providers/openai.ts'
 import {resolveAuth} from '../src/core/auth.ts'
 import {Hooks} from '../src/core/hooks.ts'
 import {TaskGraph,worktree} from '../src/tools/tasks.ts'
-import {save,childEnv} from '../src/core/shared.ts'
+import {save,childEnv,available,executable} from '../src/core/shared.ts'
 
+const win=process.platform==='win32'
 const root=path.resolve(import.meta.dirname,'..')
 const scratch=path.join(root,'.scratch')
 fs.mkdirSync(scratch,{recursive:true})
@@ -190,14 +191,43 @@ test('real Bash output spills in full and Read can page it',async t=>{
   const rr=await l.tool(use('Read',{file_path:out.persistedOutputPath,limit:1}))
   assert.ok(rr.content.includes('A'.repeat(40000)))
 })
-test('PowerShell, process tree stop and timeout',async t=>{
+test(win?'PowerShell, process tree stop and timeout':'Unix shell, detached process group stop and timeout',async t=>{
   const jobs=new Jobs(),s=new Session({cwd:tmp(t)})
-  const ps:any=await jobs.run('PowerShell',{command:'Write-Output hello'},s)
-  assert.match(ps.output,/hello/)
-  const bg:any=await jobs.run('Bash',{command:'sleep 30',run_in_background:true},s)
-  await jobs.stop(bg.task_id);assert.equal(jobs.active.size,0)
-  const slow:any=await jobs.run('Bash',{command:'sleep 10',timeout:120},s)
+  t.after(()=>jobs.close())
+  if(win){
+    const ps:any=await jobs.run('PowerShell',{command:'Write-Output hello'},s)
+    assert.match(ps.output,/hello/)
+    const bg:any=await jobs.run('Bash',{command:'sleep 30',run_in_background:true},s)
+    await jobs.stop(bg.task_id)
+  }else{
+    assert.equal(resolveShell('Bash',{PATH:''}).file,available('/bin/bash')?'/bin/bash':'/bin/sh')
+    // The descendant inherits stdout. Killing only the shell would delay close for 20 seconds.
+    const bg:any=await jobs.run('Bash',{command:'sleep 20 & echo "$!"; wait',run_in_background:true},s)
+    const child=jobs.active.get(bg.task_id).child
+    const [line]=await once(child.stdout,'data',{signal:AbortSignal.timeout(5000)})
+    assert.ok(Number(line)>0&&Number(line)!==child.pid)
+    const start=Date.now()
+    await jobs.stop(bg.task_id)
+    assert.equal(child.signalCode,'SIGKILL')
+    assert.ok(Date.now()-start<5000,'descendant still held the pipe')
+  }
+  assert.equal(jobs.active.size,0)
+  const started=Date.now()
+  const slow:any=await jobs.run('Bash',{command:win?'sleep 10':'sleep 20 & wait',timeout:120},s)
+  if(!win)assert.ok(Date.now()-started<5000)
   assert.ok(slow.timedOut)
+})
+test('absolute PATH entries and executable permissions control tool discovery',t=>{
+  const dir=tmp(t)
+  const file=path.join(dir,win?'example.exe':'example')
+  save(file,'fixture')
+  const env={PATH:['.',dir].join(path.delimiter)}
+  if(!win){
+    assert.equal(executable('example',env),undefined)
+    fs.chmodSync(file,0o755)
+  }
+  assert.equal(executable('example',env),file)
+  assert.equal(executable('example',{PATH:''}),undefined)
 })
 test('task dependencies are bidirectional, atomic and cycle checked',()=>{
   const g=new TaskGraph()
@@ -226,6 +256,7 @@ test('Windows sandbox refuses implicit backend, MXC only accepts PowerShell runn
   o.sandbox.windows={backend:'mxc'};o.mxcRunner=()=>true
   assert.equal(permission('Bash',{command:'pwd'},o).action,'deny')
   assert.equal(permission('PowerShell',{command:'pwd'},o).action,'allow')
+  for(const platform of ['linux','darwin'])assert.equal(permission('Bash',{command:'pwd'},{...o,platform}).action,'deny')
 })
 test('90 categories, non-overridable exfiltration, soft review, allow and masking',()=>{
   assert.deepEqual(['HARD','SOFT','ALLOW'].map(l=>rules.filter(r=>r.level===l).length),[1,72,17])
@@ -332,6 +363,7 @@ test('Streamable HTTP MCP JSON and SSE follow JSON-RPC ids',async t=>{
   const c=new MCP({url:o.baseURL})
   assert.equal((await c.list('remote'))[0].name,'mcp__remote__hello')
   assert.ok((await c.call('hello',{stream:true})).ok)
+  assert.deepEqual(o.requests[0].body.params.clientInfo,{name:'slim-cc',version:JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8')).version})
   assert.deepEqual(o.requests.map(r=>r.body.method),['initialize','notifications/initialized','tools/list','tools/call'])
 })
 test('worktree Agent isolation, subagent hooks and parent mailbox',async t=>{
@@ -517,6 +549,24 @@ test('auth flags, environment and persisted credentials respect scope, redaction
   assert.equal((await run(['auth','logout'])).source,'global')
   assert.equal((await run(['auth','logout','--global'])).apiKeyConfigured,false)
   for(const scope of ['.clone','.claude-clone'])assert.equal(fs.existsSync(path.join(cwd,scope,'auth.json')),false)
+})
+test('auth uses the selected home, restricts Unix files to 0600 and keeps workspaces separate',async t=>{
+  const cwd=tmp(t),home=tmp(t),env={HOME:home,USERPROFILE:win?home:cwd}
+  const global=path.join(home,'.claude-clone','auth.json')
+  const local=path.join(cwd,'.clone','auth.json')
+  await cli(cwd,{env},['auth','login','--global','--api-key','home-fixture'])
+  assert.equal(fs.existsSync(local),false)
+  assert.equal(JSON.parse(fs.readFileSync(global,'utf8')).apiKey,'home-fixture')
+  await cli(cwd,{env},['auth','login','--api-key','local-fixture'])
+  if(!win){
+    assert.equal(path.sep,'/')
+    for(const file of [global,local])assert.equal(fs.statSync(file).mode&0o777,0o600)
+    fs.chmodSync(local,0o644)
+    await cli(cwd,{env},['auth','login','--api-key','updated-fixture'])
+    assert.equal(fs.statSync(local).mode&0o777,0o600)
+  }
+  assert.equal(JSON.parse(await cli(cwd,{env},['auth','logout'])).source,'global')
+  assert.equal(JSON.parse(await cli(cwd,{env},['auth','logout','--global'])).source,'none')
 })
 test('provider inference, DeepSeek defaults, dynamic masking and private state boundaries',t=>{
   const cwd=tmp(t)
