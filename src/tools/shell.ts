@@ -5,8 +5,8 @@ import path from 'node:path'
 import {childEnv,positive,save,available,executable} from '../core/shared.ts'
 
 export function limits(env:any=process.env){
-  const timeout=positive(env.BASH_DEFAULT_TIMEOUT_MS,120000)
-  return {timeout,max:Math.max(timeout,positive(env.BASH_MAX_TIMEOUT_MS,600000)),length:Math.min(150000,positive(env.BASH_MAX_OUTPUT_LENGTH,30000))}
+  const timeout=Math.min(600000,positive(env.BASH_DEFAULT_TIMEOUT_MS,120000))
+  return {timeout,max:Math.min(600000,Math.max(timeout,positive(env.BASH_MAX_TIMEOUT_MS,600000))),length:Math.min(150000,positive(env.BASH_MAX_OUTPUT_LENGTH,30000))}
 }
 const win=process.platform==='win32'
 const system32=path.join(process.env.SystemRoot||'C:\\Windows','System32')
@@ -73,8 +73,9 @@ export class Jobs {
     const child=spawn(interpreter,args,
       {cwd:s.cwd,env:childEnv(),windowsHide:true,detached:!win,stdio:['ignore','pipe','pipe']})
     const file=path.join(s.dir,'tool-results',id+'.txt')
+    let preview='',size=0,timedOut=false,spilled=false,problem:any,stopped=false
+    const progress=()=>({task_id:id,status:'running',output:preview,truncated:spilled,...(spilled?{persistedOutputPath:file}:{})})
     const done=new Promise<any>((resolve,reject)=>{
-      let preview='',size=0,timedOut=false,spilled=false,problem:any
       const stop=()=>killTree(child)
       const timer=setTimeout(()=>{timedOut=true;stop()},Math.min(l.max,positive(input.timeout,l.timeout)))
       signal?.addEventListener('abort',stop,{once:true})
@@ -94,14 +95,14 @@ export class Jobs {
         clearTimeout(timer)
         signal?.removeEventListener('abort',stop)
         this.active.delete(id)
-        const result={id,code,shell:kind,interpreter,timedOut,output:preview,truncated:spilled,
+        const result={id,task_id:id,status:stopped?'stopped':timedOut?'timed_out':code===0?'completed':'failed',code,shell:kind,interpreter,timedOut,output:preview,truncated:spilled,
           ...(kind==='cmd'?{diagnostic:'PowerShell is unavailable. Using cmd.exe syntax.'}:{}),
           ...(spilled?{persistedOutputPath:file,persistedOutputSize:fs.statSync(file).size,hint:'Use Read with offset and limit to inspect the full output.'}:{})}
         if(input.run_in_background)this.completed.set(id,problem?{error:problem.message}:result)
         problem?reject(problem):resolve(result)
       })
     })
-    this.active.set(id,{child,done})
+    this.active.set(id,{child,done,progress,stop:()=>{stopped=true;killTree(child)}})
     if(input.run_in_background){done.catch(()=>{});return {task_id:id,status:'running'}}
     return done
   }
@@ -123,12 +124,12 @@ export class Jobs {
     if(this.completed.has(id))return this.completed.get(id)
     const job=this.active.get(id)
     if(!job)throw Error('unknown background task')
-    const pending={task_id:id,status:'running'}
-    if(!block)return pending
+    const pending=()=>job.progress?.()??{task_id:id,status:'running'}
+    if(!block)return pending()
     let timer
     try{
       return await Promise.race([job.done,new Promise(resolve=>{
-        timer=setTimeout(()=>resolve(pending),Math.min(600000,Math.max(0,timeout)))
+        timer=setTimeout(()=>resolve(pending()),Math.min(600000,Math.max(0,timeout)))
       })])
     }finally{clearTimeout(timer)}
   }
@@ -136,7 +137,7 @@ export class Jobs {
     const job=this.active.get(id)
     if(!job)throw Error('unknown background task')
     if(job.controller)job.controller.abort()
-    else killTree(job.child)
+    else job.stop()
     return job.done
   }
   async close(){await Promise.allSettled([...this.active.keys()].map(id=>this.stop(id)))}

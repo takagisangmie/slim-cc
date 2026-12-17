@@ -33,6 +33,7 @@ export function permission(name:string,input:any,o:any){
   if(file){
     if(!(o.roots||[o.cwd]).some((r:string)=>inside(r,arg)))return deny('outside working directories')
     if(/(?:^|[\\/])(?:\.claude-clone|\.clone)[\\/]auth\.json(?:\.bak)?$/i.test(arg))return deny('private authentication state')
+    if(write&&/(?:^|[\\/])(?:\.mcp\.json|\.claude[\\/]settings(?:\.local)?\.json)$/i.test(arg))return deny('policy self-modification')
     if(inside(path.join(o.cwd,'.clone'),arg)&&!(name==='Read'&&inside(path.join(o.cwd,'.clone',o.sessionId||'','tool-results'),arg)))return deny('private session state')
   }
   if(shell&&/(?:\.clone|\.claude-clone)[\\/]auth\.json/i.test(arg))return deny('private authentication state')
@@ -69,7 +70,7 @@ export function permission(name:string,input:any,o:any){
     })
   }
   if(match(p.alwaysDenyRules||p.deny))return deny('deny rule')
-  if(match(p.alwaysAskRules||p.ask))return ask('ask rule')
+  if(match(p.alwaysAskRules||(typeof p.ask==='function'?undefined:p.ask)))return ask('ask rule')
   if(guard.block)return ask(guard.category)
   if(shell&&analyzeShell(arg).review)return ask('shell syntax requires review')
   if(match(p.alwaysAllowRules||p.allow,true))return decision('allow','allow rule')

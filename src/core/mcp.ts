@@ -136,7 +136,7 @@ export class MCP {
   }
   async list(server:string){
     this.server=server
-    await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'slim-cc',version:'2.1.351-slim.3'}})
+    await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'slim-cc',version:'2.1.351-slim.4'}})
     await this.rpc('notifications/initialized',{},true)
     const tools:Schema[]=[]
     let cursor

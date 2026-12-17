@@ -1,4 +1,5 @@
 import os from 'node:os'
+import {settingsFor} from './config.ts'
 import {Session} from './session.ts'
 import {createProvider} from '../providers/index.ts'
 import {discoverAgents,discoverSkills,loadSkill,extraDirectories} from './skills.ts'
@@ -6,7 +7,7 @@ import {noReplay} from '../providers/anthropic.ts'
 import {Tools,validate} from '../tools/index.ts'
 import {agents,worktree} from '../tools/tasks.ts'
 import {Compactor,threshold,reserve} from './compaction.ts'
-import {assemble,reminder} from './prompt-assembler.ts'
+import {assemble,reminder,snapshot} from './prompt-assembler.ts'
 import {Hooks} from './hooks.ts'
 import {permission,readOnly,modes} from './permissions.ts'
 import {redact} from './guardrails.ts'
@@ -49,6 +50,7 @@ export class Loop {
   concurrency:{active:number,limit:number}
   mcpQueue:string[]=[]
   constructor(opts:any={},parent?:Loop){
+    if(!opts.settingsLoaded)opts=settingsFor(opts.cwd||process.cwd(),opts)
     this.concurrency=parent?.concurrency??{active:0,limit:subagentLimit()}
     const maxTokens=outputLimit(opts.maxTokens)
     this.session=new Session(opts)
@@ -59,6 +61,7 @@ export class Loop {
     if(!modes.includes(this.o.mode))throw Error('Invalid mode')
     this.billing=opts.billing||{cost:0,input:0,output:0}
     this.provider=createProvider({...opts,cwd:s.cwd})
+    this.o.snapshot=snapshot(s,this.o)
     this.o.skills=discoverSkills(s.cwd,extra)
     this.o.agentDefinitions=opts.agentDefinitions||discoverAgents(s.cwd,opts.agents,extra)
     this.o.effort??=process.env.CLAUDE_EFFORT
@@ -87,6 +90,7 @@ export class Loop {
   async start(){
     if(this.started)return
     await this.tools.connect()
+    this.o.initialTools=this.tools.pool().map(t=>t.name)
     this.o.deferredNames=this.tools.all.filter(t=>t.isDeferred).map(t=>t.name)
     await this.hook('SessionStart',{source:this.o.resume?'resume':'startup'})
     this.started=true
@@ -103,15 +107,21 @@ export class Loop {
     const response=await this.provider.send(body,ctx)
     const u=response.usage||{},b=this.billing
     b.input+=u.input_tokens||0;b.output+=u.output_tokens||0
-    b.cost+=u.cost_usd??response.cost_usd??((u.input_tokens||0)*(this.o.inputPerMillion??3)+(u.output_tokens||0)*(this.o.outputPerMillion??15))/1e6
+    const cached=u.cache_read_input_tokens||0,created=u.cache_creation_input_tokens||0
+    b.cache_read=(b.cache_read||0)+cached
+    b.cache_creation=(b.cache_creation||0)+created
+    const price=this.o.inputPerMillion??3
+    const inputCost=(u.input_tokens||0)*price+cached*(this.o.cacheReadPerMillion??price*0.1)+created*(this.o.cacheWritePerMillion??price*1.25)
+    b.cost+=u.cost_usd??response.cost_usd??(inputCost+(u.output_tokens||0)*(this.o.outputPerMillion??15))/1e6
     this.check()
     return response
   }
-  async compact(c=new Compactor(),ctx:any={},manual=true){
+  async compact(c=new Compactor(),ctx:any={},manual=true,focus=''){
     const s=this.session
     const messages=await c.run(s.messages,this.turns,async (history:Message[])=>{
       await this.hook('PreCompact',{trigger:manual?'manual':'auto'})
-      return prose(await this.request({system:template('summary.md'),messages:history,max_tokens:4096},ctx))
+      const system=template('summary.md')+(focus?'\nSummary focus requested by the user: '+focus:'')
+      return prose(await this.request({system,messages:history,max_tokens:4096},ctx))
     },manual)
     if(messages!==s.messages){
       s.reset(messages)
@@ -215,7 +225,7 @@ export class Loop {
       }
     }
   }
-  async tool(b:any){
+  async tool(b:any,operator=false){
     const name=b.name,schema=this.tools.pool().find(t=>t.name===name)
     let input=b.input
     const data=()=>({tool_name:name,tool_input:input,tool_use_id:b.id})
@@ -232,25 +242,31 @@ export class Loop {
       const pre=await this.hook('PreToolUse',data())
       input=pre.input??input
       validate(schema,input)
+      if(operator&&pre.input)operator=false
       const decide=()=>permission(name,input,this.o)
       let p=decide()
       if(p.action==='deny')throw Error('Denied: '+p.reason)
-      if(p.action==='ask'||pre.decision==='ask'){
-        const q=await this.hook('PermissionRequest',{...data(),reason:p.reason})
+      const reason=pre.reason||p.reason
+      if(pre.decision==='ask'||p.action==='ask'&&!((pre.decision==='allow'||operator)&&p.reason==='permission required')){
+        const q=await this.hook('PermissionRequest',{...data(),reason})
         if(q.input){
           input=q.input;validate(schema,input);p=decide()
           if(p.action==='deny')throw Error('Denied: '+p.reason)
         }
-        const approved=q.decision==='allow'||await this.o.approve?.(name,input,p.reason)
-        if(!approved)throw Error('Denied: '+p.reason)
+        const approved=q.decision==='allow'||await this.o.approve?.(name,input,reason)
+        if(!approved)throw Error('Denied: '+reason)
       }
       this.check()
       this.emit('tool_use',{name,input,id:b.id})
       const output=await this.tools.run(name,input,{signal:this.controller?.signal,delegate:(i:any)=>this.delegate(i),skill:(i:any)=>this.skill(i.skill,i.args)})
+      const failed=output?.status!=='stopped'&&(output?.code!=null&&output.code!==0||!!output?.timedOut)
+      if(failed)throw Error(JSON.stringify(output))
       await this.hook('PostToolUse',{...data(),tool_response:output})
-      return finish(JSON.stringify(output),output?.code!=null&&output.code!==0||!!output?.timedOut)
+      return finish(JSON.stringify(output))
     }catch(e:any){
       if(noReplay(e)||e.message==='max_budget_usd'||e.name==='AbortError')throw e
+      try{await this.hook('PostToolUseFailure',{...data(),error:redact(e.message)})}
+      catch(failure:any){return finish(e.message+'\n'+failure.message,true)}
       return finish(e.message,true)
     }
   }
@@ -285,6 +301,7 @@ export class Loop {
     let fresh=true,continuations=0
     try{
       await this.hook('UserPromptSubmit',{prompt,attachments:attachmentMetadata(attachments)})
+      s.beginTurn()
       s.append({role:'user',content:[text(prompt)]})
       if(matched?.context==='fork'){
         const result=await this.skill(slash![1],slash![2])
@@ -333,7 +350,7 @@ export class Loop {
         if(s.messages.at(-1)?.content[0]?.text===prompt)s.reset(s.messages.slice(0,-1))
       }
       throw e
-    }finally{signal?.removeEventListener('abort',abort);this.controller=undefined}
+    }finally{s.active=false;signal?.removeEventListener('abort',abort);this.controller=undefined}
   }
   async close(){await this.tools.close()}
 }

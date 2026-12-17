@@ -48,7 +48,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.351-slim.3')
+  assert.equal(meta('--version'),'2.1.351-slim.4')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
 })
@@ -94,7 +94,7 @@ test('real EXE stream-json: stale edit, native search, native shell spill, isola
       return message(edit('note.txt','old','wrong'))
     },
     message(read('note.txt'),edit('note.txt','external','fresh')),
-    message(use('Glob',{pattern:'**/*.txt'}),use('Grep',{pattern:'^fresh'})),
+    message(use('Glob',{pattern:'**/*.txt'}),use('Grep',{pattern:'^fresh',output_mode:'content'})),
     commandStep(inspect),commandStep(bareLong),tail,
     message(use('Agent',{isolation:'worktree',prompt:'Edit the copy'})),
     message(read('note.txt'),edit('note.txt','fresh','child')),ok,
@@ -268,4 +268,16 @@ test('bare executable keeps valid MCP tools and forwards interleaved notificatio
   assert.match(JSON.stringify(o.requests[0].body.messages),/server-online/)
   assert.match(JSON.stringify(o.requests[0].body.system),/mcp__local__good/)
   assert.doesNotMatch(JSON.stringify(o.requests[0].body.system),/mcp__local__bad/)
+})
+
+test('bare executable REPL loads native files and rolls back starter instructions on disk',()=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'native-'))
+  fs.mkdirSync(path.join(cwd,'.claude','commands'),{recursive:true})
+  fs.writeFileSync(path.join(cwd,'.claude','commands','sample.md'),'Explain $ARGUMENTS')
+  fs.writeFileSync(path.join(cwd,'.claude','CLAUDE.md'),'portable instructions')
+  const result=spawnSync(bin,[],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:20000,
+    input:'/memory\n/skills\n/init\n/diff\n/rewind\n!echo portable-shell\n/exit\n'})
+  assert.equal(result.status,0,result.stderr)
+  assert.match(result.stdout,/CLAUDE.md.*sample.*Created CLAUDE.md.*\+# Project guide.*"turns":1.*portable-shell/s)
+  assert.equal(fs.existsSync(path.join(cwd,'CLAUDE.md')),false)
 })

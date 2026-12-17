@@ -1,5 +1,7 @@
 import fs from 'node:fs'
+import {isUtf8} from 'node:buffer'
 import path from 'node:path'
+import {changeSummary} from '../core/diff.ts'
 import {sha,canonical,positive} from '../core/shared.ts'
 import type {Session} from '../core/session.ts'
 
@@ -13,7 +15,9 @@ export async function fileTool(s:Session,name:string,i:any){
   if(name==='Read'){
     const before=await fs.promises.stat(file)
     if(!before.isFile())throw Error('Expected a regular file')
-    const content=await fs.promises.readFile(file,'utf8')
+    const bytes=await fs.promises.readFile(file)
+    if(bytes.includes(0)||!isUtf8(bytes))throw Error('Binary file detected. Read only supports UTF-8 text files.')
+    const content=bytes.toString('utf8')
     const after=await fs.promises.stat(file)
     if(after.mtimeMs!==before.mtimeMs||after.size!==before.size||after.ino!==before.ino)throw Error('stale_read')
     const lines=content.split(/\r?\n/)
@@ -27,34 +31,40 @@ export async function fileTool(s:Session,name:string,i:any){
   if(fs.existsSync(file)){
     const r=s.readFileState.get(file)
     if(!r||r.isPartialView)throw Error('Read it first before writing to it.')
-    const newer=Math.floor(fs.statSync(file).mtimeMs)>r.timestamp
     old=fs.readFileSync(file,'utf8')
-    if(newer&&(r.contentHash?sha(old)!==r.contentHash:old!==r.content))throw Error('stale_read')
+    if(r.contentHash?sha(old)!==r.contentHash:old!==r.content)throw Error('stale_read')
   }else if(name==='Edit'||s.readFileState.has(file))throw Error('stale_read: file missing')
   let next=i.content,count=1
   if(name==='Edit'){
     if(!i.old_string||i.old_string===i.new_string)throw Error('Expected a nonempty change')
-    const parts=old.split(i.old_string)
+    let parts=old.split(i.old_string),replacement=i.new_string
+    // Read displays LF separators. Prefer exact matches in mixed-ending files.
+    if(parts.length===1&&old.includes('\r\n')&&!i.old_string.includes('\r\n')){
+      parts=old.split(i.old_string.replace(/\n/g,'\r\n'))
+      replacement=i.new_string.replace(/\r?\n/g,'\r\n')
+    }
     count=parts.length-1
-    if(!count)throw Error('old_string not found')
-    if(count>1&&!i.replace_all)throw Error('Multiple matches, set replace_all or narrow the selection')
-    next=parts.join(i.new_string)
+    if(!count)throw Error('old_string not found. Read the current file and copy the exact text including whitespace.')
+    if(count>1&&!i.replace_all)throw Error('Multiple matches. Include more surrounding context or use replace_all to change every match.')
+    next=parts.join(replacement)
   }
-  const a=old.split('\n'),b=next.split('\n')
-  let start=0,end=0
-  while(start<a.length&&a[start]===b[start])start++
-  while(end<Math.min(a.length,b.length)-start&&a.at(-end-1)===b.at(-end-1))end++
-  const structuredPatch=[{oldStart:start+1,newStart:start+1,oldLines:a.length-end-start,newLines:b.length-end-start,
-    lines:[...a.slice(start,a.length-end).map(l=>'-'+l),...b.slice(start,b.length-end).map(l=>'+'+l)]}]
-  s.snapshot(file)
+  const patch=changeSummary(old,next)
+  s.snapshot(file,next)
   fs.mkdirSync(path.dirname(file),{recursive:true})
   fs.writeFileSync(file,next)
   s.readFileState.set(file,baseline(file,next))
-  return {file,count,structuredPatch}
+  return {file,count,...patch}
+}
+const types:Record<string,string[]>={
+  ts:['ts','tsx','cts','mts'],js:['js','jsx','cjs','mjs'],py:['py','pyi'],md:['md','markdown'],
+  json:['json','jsonc'],yaml:['yml','yaml'],rust:['rs'],cpp:['cc','cpp','cxx','hpp','h'],go:['go']
 }
 export async function search(cwd:string,name:string,i:any){
   const base=target(cwd,i),started=Date.now(),limit=positive(i.head_limit,100),offset=positive(i.offset,0)
-  const results:any[]=[],pattern=name==='Grep'?new RegExp(i.pattern,i['-i']||i.ignore_case?'i':''):null
+  const mode=i.output_mode??'files_with_matches'
+  if(!['content','count','files_with_matches'].includes(mode))throw Error('Invalid output_mode')
+  const flags=(i['-i']||i.ignore_case?'i':'')+(i.multiline?'gms':'')
+  const results:any[]=[],pattern=name==='Grep'?new RegExp(i.pattern,flags):null
   let timedOut=false
   const expired=()=>timedOut||=(Date.now()-started>positive(i.timeout,10000))
   const full=()=>results.length>offset+limit||expired()
@@ -74,14 +84,33 @@ export async function search(cwd:string,name:string,i:any){
     const glob=name==='Glob'?i.pattern:i.glob
     if(glob&&!path.matchesGlob(rel,glob)&&!path.matchesGlob(file,glob))return
     if(!pattern){results.push(file);return}
-    const data=await fs.promises.readFile(file,'utf8')
-    if(data.includes('\0'))return
+    if(i.type&&!(types[i.type]??[i.type]).includes(path.extname(file).slice(1).toLowerCase()))return
+    const bytes=await fs.promises.readFile(file)
+    if(bytes.includes(0)||!isUtf8(bytes))return
+    const data=bytes.toString('utf8')
     const lines=data.split(/\r?\n/)
-    for(let n=0;n<lines.length&&!full();n++){
-      if(!pattern.test(lines[n]))continue
-      const c=i.context??i['-C']??0
-      results.push({file,line:n+1,text:lines[n],context:lines.slice(Math.max(0,n-(i['-B']??c)),n+1+(i['-A']??c))})
+    let count=0
+    function hit(n:number,end=n){
+      count++
+      if(mode==='files_with_matches'){results.push(file);return true}
+      if(mode==='content'){
+        const c=i.context??i['-C']??0
+        results.push({file,...(i['-n']===false?{}:{line:n+1}),text:lines.slice(n,end+1).join('\n'),
+          context:lines.slice(Math.max(0,n-(i['-B']??c)),end+1+(i['-A']??c))})
+      }
+      return full()
     }
+    if(i.multiline){
+      let cursor=0,n=0
+      for(const match of lines.join('\n').matchAll(pattern)){
+        while(cursor<match.index!)cursor+=lines[n++].length+1
+        const start=cursor>match.index!?n-1:n
+        if(hit(start,start+match[0].split('\n').length-1))break
+      }
+    }else for(let n=0;n<lines.length&&!full();n++){
+      if(pattern.test(lines[n])&&hit(n))break
+    }
+    if(count&&mode==='count')results.push({file,count})
   }
   await walk(base)
   return {results:results.slice(offset,offset+limit),truncated:results.length>offset+limit,timedOut}

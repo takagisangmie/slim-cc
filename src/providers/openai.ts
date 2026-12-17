@@ -87,9 +87,11 @@ async function completion(response:Response,event?:Function){
     if(block)content.push(block)
   }
   if(!content.length&&!limited)throw new Incomplete('empty_response')
+  const cached=usage.prompt_tokens_details?.cached_tokens??usage.prompt_cache_hit_tokens??0
   return {id,model,type:'message',role:'assistant',content,
     stop_reason:limited?'max_tokens':calls.size?'tool_use':'end_turn',
-    usage:{input_tokens:usage.prompt_tokens??0,output_tokens:usage.completion_tokens??0}}
+    usage:{input_tokens:Math.max(0,(usage.prompt_tokens??0)-cached),output_tokens:usage.completion_tokens??0,
+      ...(cached?{cache_read_input_tokens:cached}:{})}}
 }
 export class OpenAICompat {
   baseURL:string

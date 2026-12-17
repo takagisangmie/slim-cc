@@ -12,7 +12,7 @@ import {Loop,requeueWindow,subagentLimit} from '../src/core/loop.ts'
 import {Session} from '../src/core/session.ts'
 import {assemble,breakpoint} from '../src/core/prompt-assembler.ts'
 import {permission,modes} from '../src/core/permissions.ts'
-import {classify,analyzeShell,rules,redact} from '../src/core/guardrails.ts'
+import {classify,analyzeShell,rules,redact,protectKey,streamBoundary} from '../src/core/guardrails.ts'
 import {MCP,mcpLimit} from '../src/core/mcp.ts'
 import {fileTool,search} from '../src/tools/files.ts'
 import {Jobs,limits,resolveShell} from '../src/tools/shell.ts'
@@ -160,6 +160,33 @@ for(const name of ['Edit','Write'])test(name+' allows touch, rejects later conte
   new Session({cwd:s.cwd,resume:s.id}).rewind()
   assert.equal(fs.readFileSync(f,'utf8'),'before')
 })
+test('Edit accepts LF text copied from Read and preserves Windows CRLF bytes',async t=>{
+  const s=new Session({cwd:tmp(t)}),file_path=path.join(s.cwd,'windows.txt')
+  const original='header\r\nfirst\r\nsecond\r\nfooter\r\n'
+  save(file_path,original)
+  const view:any=await fileTool(s,'Read',{file_path})
+  const old_string=view.content.split('\n').slice(1,3).map((line:string)=>line.replace(/^\d+\t/,'')).join('\n')
+  assert.equal(old_string,'first\nsecond')
+  const result:any=await fileTool(s,'Edit',{file_path,old_string,new_string:'one\ntwo\r\nthree'})
+  assert.equal(result.count,1)
+  assert.equal(fs.readFileSync(file_path,'utf8'),'header\r\none\r\ntwo\r\nthree\r\nfooter\r\n')
+  s.rewind()
+  assert.equal(fs.readFileSync(file_path,'utf8'),original)
+})
+test('CRLF fallback respects replace_all and prefers literal matches in mixed files',async t=>{
+  const s=new Session({cwd:tmp(t)}),file_path=path.join(s.cwd,'mixed.txt')
+  const i={file_path,old_string:'a\nb',new_string:'x\ny'}
+  save(file_path,'a\r\nb\r\na\r\nb\r\n')
+  await fileTool(s,'Read',{file_path})
+  await assert.rejects(fileTool(s,'Edit',i),/Multiple matches.*replace_all/)
+  const result:any=await fileTool(s,'Edit',{...i,replace_all:true})
+  assert.equal(result.count,2)
+  assert.equal(fs.readFileSync(file_path,'utf8'),'x\r\ny\r\nx\r\ny\r\n')
+  save(file_path,'a\r\nb\r\na\nb\n')
+  await fileTool(s,'Read',{file_path})
+  await fileTool(s,'Edit',i)
+  assert.equal(fs.readFileSync(file_path,'utf8'),'a\r\nb\r\nx\ny\n')
+})
 test('multiple literal edits require replace_all, rewind newly created file',async t=>{
   const s=new Session({cwd:tmp(t)})
   const i={file_path:'a',content:'abc abc',old_string:'abc',new_string:'$&'}
@@ -175,13 +202,13 @@ test('Glob and Grep paginate with surrounding lines',async t=>{
   for(const f of ['a','b','c'])save(path.join(cwd,f+'.ts'),'a\nfoo1\nc')
   const g=await search(cwd,'Glob',{pattern:'**/*.ts',head_limit:2})
   assert.equal(g.results.length,2);assert.equal(g.truncated,true)
-  const r=await search(cwd,'Grep',{pattern:'foo\\d',context:1,offset:1,head_limit:1})
+  const r=await search(cwd,'Grep',{pattern:'foo\\d',output_mode:'content',context:1,offset:1,head_limit:1})
   assert.deepEqual(r.results[0].context,['a','foo1','c']);assert.equal(r.timedOut,false)
 })
-test('timeout and output defaults, raised timeout floor and hard output cap',()=>{
+test('timeout and output defaults, hard timeout and output caps',()=>{
   assert.deepEqual(limits({}),{timeout:120000,max:600000,length:30000})
-  assert.deepEqual(limits({BASH_DEFAULT_TIMEOUT_MS:'710000',BASH_MAX_OUTPUT_LENGTH:'999999'}),{timeout:710000,max:710000,length:150000})
-  assert.equal(limits({BASH_MAX_TIMEOUT_MS:800000}).max,800000)
+  assert.deepEqual(limits({BASH_DEFAULT_TIMEOUT_MS:'710000',BASH_MAX_OUTPUT_LENGTH:'999999'}),{timeout:600000,max:600000,length:150000})
+  assert.equal(limits({BASH_MAX_TIMEOUT_MS:800000}).max,600000)
 })
 test('real Bash output spills in full and Read can page it',async t=>{
   const l=loop(t,{mode:'bypassPermissions'})
@@ -1168,4 +1195,236 @@ test('Anthropic moves only the latest user cache marker without mutating input o
   assert.deepEqual(c.system,[stale(say('compact'))])
   assert.doesNotMatch(JSON.stringify(c.messages),/cache_control/)
   assert.deepEqual(body,original)
+})
+
+test('native settings, instructions, project memory, commands and MCP coexist with legacy files',async t=>{
+  const cwd=tmp(t),home=tmp(t),env={HOME:home,USERPROFILE:home}
+  const mcp=await mock(t,{json:{id:1,result:{}}},{json:{}},{json:{id:3,result:{tools:[{name:'ping',inputSchema:{type:'object'}}]}}})
+  const o=await mock(t,ok,ok)
+  save(path.join(home,'.claude-code-clone/CLAUDE.md'),'legacy-guide')
+  save(path.join(home,'.claude/CLAUDE.md'),'native-guide')
+  save(path.join(home,'.claude/rules/global.md'),'global-rule')
+  save(path.join(home,'.claude/settings.json'),'{"model":"global","effortLevel":"low","maxTokens":13333}')
+  save(path.join(home,'.claude/commands/hello.md'),'Global $ARGUMENTS')
+  save(path.join(home,'.claude/skills/sample/SKILL.md'),'Sample')
+  save(path.join(home,'.claude-code-clone/agents/legacy.md'),'Legacy')
+  save(path.join(home,'.claude/agents/reviewer.md'),'Review changes')
+  save(path.join(home,'.claude/projects',fs.realpathSync.native(cwd).replace(/[^a-zA-Z0-9]/g,'-'),'memory/MEMORY.md'),'saved-fact')
+  save(path.join(cwd,'.clone/MEMORY.md'),'legacy-fact')
+  save(path.join(cwd,'CLAUDE.md'),'project-guide')
+  save(path.join(cwd,'.claude/CLAUDE.md'),'hidden-guide')
+  save(path.join(cwd,'CLAUDE.local.md'),'local-guide')
+  save(path.join(cwd,'.claude/rules/g.md'),'project-rule')
+  save(path.join(cwd,'.claude/settings.json'),'{"model":"project","effortLevel":"high"}')
+  save(path.join(cwd,'.claude/settings.local.json'),'{"model":"local"}')
+  save(path.join(cwd,'.claude/commands/review.md'),'Check $ARGUMENTS')
+  save(path.join(cwd,'.mcp.json'),JSON.stringify({mcpServers:{fixture:{url:mcp.baseURL,subscribe:false}}}))
+  assert.deepEqual(JSON.parse(await cli(cwd,{env},['mcp','list'])),['fixture'])
+  const out=await cli(cwd,{...o,env},[],'/memory\n/agents\n/skills\n/hello world\n/review tests\n/mcp\n/exit\n')
+  for(const value of ['saved-fact','legacy-fact','reviewer','legacy','sample','fixture','"connected":true'])assert.ok(out.includes(value),value)
+  const [a,b]=o.requests.map(r=>r.body)
+  assert.equal(a.model,'local')
+  assert.equal(a.max_tokens,13333)
+  assert.equal(a.output_config.effort,'high')
+  assert.equal(a.messages[0].content[0].text,'Global world')
+  assert.equal(b.messages.at(-1).content[0].text,'Check tests')
+  for(const name of ['legacy-guide','native-guide','global-rule','project-guide','hidden-guide','local-guide','project-rule','legacy-fact','saved-fact','mcp__fixture__ping'])
+    assert.ok(JSON.stringify(a.system).includes(name),name)
+  assert.deepEqual(a.system,b.system)
+  assert.deepEqual(a.tools,b.tools)
+  assert.ok(a.tools.length<=15)
+  assert.equal(mcp.requests.length,3)
+})
+
+test('session environment and instructions stay static across edits, memory and plan changes',async t=>{
+  const cwd=tmp(t),guide=path.join(cwd,'CLAUDE.md')
+  save(guide,'first-guidance')
+  const o=await mock(t,ok,ok)
+  const l=loop(t,{...o,cwd,autoMemory:true,noSessionPersistence:false})
+  await l.turn('one')
+  save(guide,'second-guidance')
+  l.o.mode='plan'
+  await l.turn('two')
+  const [a,b]=o.requests.map(r=>r.body)
+  assert.deepEqual(a.system,b.system)
+  assert.deepEqual(a.tools,b.tools)
+  assert.match(a.system[1].text,/first-guidance.*Working directory:.*OS:.*Shell:.*Git:/s)
+  assert.doesNotMatch(b.system[1].text,/second-guidance/)
+  assert.match(b.messages.at(-1).content.at(-1).text,/ExitPlanMode/)
+  assert.equal(JSON.stringify(b).match(/"cache_control"/g)?.length,3)
+  assert.ok(Buffer.byteLength(a.system[0].text)>=1500&&Buffer.byteLength(a.system[0].text)<=2200)
+})
+
+test('checkpoint rewind restores whole turns and history across restart and compaction',async t=>{
+  const cwd=tmp(t),file=path.join(cwd,'note'),created=path.join(cwd,'new')
+  save(file,'old\r\n')
+  const edit=(from:string,to:string)=>use('Edit',{file_path:'note',old_string:from,new_string:to})
+  const o=await mock(t,ok,message(use('Read',{file_path:'note'}),edit('old','mid'),edit('mid','first'),use('Write',{file_path:'new',content:'created'})),ok,
+    message(edit('first','second')),ok,message(say('summary')))
+  const l=loop(t,{...o,cwd,noSessionPersistence:false,mode:'acceptEdits'})
+  await l.turn('intro')
+  await l.turn('first change')
+  await l.turn('second change')
+  assert.match(l.session.diff(),/note \+1\/-1.*-old.*\+second.*new \+1\/-0/s)
+  await l.compact()
+  const resumed=new Session({cwd,resume:l.session.id})
+  assert.throws(()=>resumed.rewind(0),/checkpoint/)
+  save(created,'external')
+  assert.throws(()=>resumed.rewind(2),/external change/)
+  assert.equal(fs.readFileSync(file,'utf8'),'second\r\n')
+  save(created,'created')
+  assert.equal(resumed.rewind(2).files.length,2)
+  assert.equal(fs.readFileSync(file,'utf8'),'old\r\n')
+  assert.equal(fs.existsSync(created),false)
+  const again=new Session({cwd,resume:l.session.id})
+  assert.equal(again.messages.length,2)
+  assert.equal(again.messages[0].content[0].text,'intro')
+  assert.equal(again.diff(),'')
+  again.rewind()
+  assert.equal(again.messages.length,0)
+})
+
+test('Grep output modes, type, line numbers, multiline and binary filtering',async t=>{
+  const cwd=tmp(t)
+  save(path.join(cwd,'a.ts'),'first\nfind me\nfind again\nend')
+  save(path.join(cwd,'b.js'),'find')
+  save(path.join(cwd,'c.ts'),'find\0binary')
+  const grep=async (options:any)=> (await search(cwd,'Grep',{pattern:'find',...options})).results
+  assert.deepEqual((await grep({})).map(f=>path.basename(f)),['a.ts','b.js'])
+  assert.deepEqual((await grep({output_mode:'count'})).map(r=>r.count),[2,1])
+  const [row]=await grep({output_mode:'content',type:'ts',multiline:true,pattern:'me\\nfind','-n':true})
+  assert.equal(row.line,2)
+  assert.equal(row.text,'find me\nfind again')
+  assert.equal((await grep({output_mode:'content',type:'js','-n':false}))[0].line,undefined)
+  await assert.rejects(grep({output_mode:'bad'}),/output_mode/)
+  const s=new Session({cwd})
+  await assert.rejects(fileTool(s,'Read',{file_path:'c.ts'}),/Binary file/)
+  const i={file_path:'a.ts',old_string:'find',new_string:'test'}
+  await fileTool(s,'Read',i)
+  await assert.rejects(fileTool(s,'Edit',i),/context.*replace_all/)
+  await assert.rejects(fileTool(s,'Edit',{...i,old_string:'absent'}),/not found.*Read/)
+  const changed:any=await fileTool(s,'Edit',{...i,replace_all:true})
+  assert.equal(changed.summary,'+2/-2')
+  assert.match(changed.diff,/@@.*first.*-find me.*\+test me.*end/s)
+})
+
+test('native command hook matcher, updatedInput, allow, failure and model context',async t=>{
+  const cwd=tmp(t)
+  save(path.join(cwd,'hook.cjs'),String.raw`
+    let raw=''
+    process.stdin.on('data',s=>raw+=s).on('end',()=>{
+      const {hook_event_name:event,tool_name:name}=JSON.parse(raw)
+      require('node:fs').appendFileSync('events',event+' '+name+'\n')
+      if(name==='Edit'&&event==='PreToolUse'){process.stderr.write('more context needed');process.exitCode=2;return}
+      const data=event==='PreToolUse'?{permissionDecision:'allow',updatedInput:{file_path:'adjusted',content:'ok'}}:{additionalContext:event+' note'}
+      console.log(JSON.stringify({hookSpecificOutput:data}))
+    })
+  `)
+  const hooks=Object.fromEntries(['PreToolUse','PostToolUse','PostToolUseFailure'].map(k=>[k,[{matcher:'^(Bash|Edit|Write)$',hooks:[{type:'command',command:'node hook.cjs'}]}]]))
+  save(path.join(cwd,'.claude/settings.json'),JSON.stringify({hooks}))
+  const o=await mock(t,message(use('Glob',{pattern:'*'}),use('Write',{file_path:'original',content:'x'}),use('Edit',{file_path:'adjusted',old_string:'ok',new_string:'x'})),ok)
+  const l=loop(t,{cwd,...o})
+  await l.turn('run tools')
+  assert.equal(fs.readFileSync(path.join(cwd,'adjusted'),'utf8'),'ok')
+  assert.equal(fs.existsSync(path.join(cwd,'original')),false)
+  assert.equal(fs.readFileSync(path.join(cwd,'events'),'utf8'),'PreToolUse Write\nPostToolUse Write\nPreToolUse Edit\nPostToolUseFailure Edit\n')
+  assert.match(JSON.stringify(o.requests[1].body.messages.at(-1)),/more context needed.*PostToolUse note.*PostToolUseFailure note/)
+})
+
+test('hook ask and deny explain decisions and allow cannot override hard permission denial',async t=>{
+  const l=loop(t,{mode:'acceptEdits',hooks:{PreToolUse:[()=>({permissionDecision:'ask',permissionDecisionReason:'manual check'})]}})
+  const call=use('Write',{file_path:'note',content:'value'})
+  assert.match((await l.tool(call)).content,/manual check/)
+  l.hooks.config.PreToolUse=[()=>({permissionDecision:'deny',permissionDecisionReason:'protected'})]
+  assert.match((await l.tool(call)).content,/protected/)
+  l.hooks.config.PreToolUse=[()=>({permissionDecision:'allow'})]
+  assert.match((await l.tool(use('Write',{file_path:'../outside',content:'value'}))).content,/outside working directories/)
+})
+
+test('REPL commands inline files, run local shell, show changes and cost, compact, rewind and clear',async t=>{
+  const cwd=tmp(t),note=path.join(cwd,'cart.js')
+  save(note,'before')
+  const msg=message(use('Edit',{file_path:'cart.js',old_string:'before',new_string:'after'}))
+  const o=await mock(t,{json:{...msg,usage:{input_tokens:5,output_tokens:3,cache_read_input_tokens:45}}},message(say('verified once')),message(say('summary')),ok)
+  const input=['/init','/init','!echo local-shell-output','please edit @cart.js','/cost','/diff','/compact retain cart details',
+    '/rewind 1','/diff','/clear','/context','new conversation','/exit',''].join('\n')
+  const out=await cli(cwd,o,['--mode','acceptEdits'],input)
+  assert.match(out,/Created CLAUDE.md.*already exists/s)
+  assert.match(out,/local-shell-output/)
+  assert.match(out,/● Read\(cart\.js\).*● Edit\(cart\.js\) \+1\/-1/s)
+  assert.equal(out.match(/verified once/g)?.length,1)
+  assert.match(out,/"cache_read":45.*"cache_hit_rate":"75.00%".*"estimated_usd":/s)
+  assert.match(out,/-before.*\+after.*Compacted.*"turns":1.*Conversation cleared.*"messages":0/s)
+  assert.match(o.requests[0].body.messages[0].content[0].text,/Referenced file.*1\tbefore/s)
+  assert.match(JSON.stringify(o.requests[2].body.system),/retain cart details/)
+  assert.equal(o.requests[3].body.messages.length,1)
+  assert.equal(fs.readFileSync(note,'utf8'),'before')
+  assert.ok(fs.existsSync(path.join(cwd,'CLAUDE.md')))
+})
+
+test('REPL commands respect file and shell denials without contacting the provider',async t=>{
+  const cwd=tmp(t),o=await mock(t)
+  const out=await cli(cwd,o,['--settings','{"permissions":{"deny":["PowerShell","Bash"]}}'],
+    '!echo NEVER-EXECUTED\nread @../forbidden\n/hooks\n/exit\n')
+  assert.match(out,/deny rule.*outside working directories/s)
+  assert.doesNotMatch(out,/NEVER-EXECUTED/)
+  assert.equal(o.requests.length,0)
+})
+
+test('streaming flushes Chinese text and masks keys split over multiple deltas',()=>{
+  protectKey('fixture fixture private')
+  let pending='',out=''
+  for(const token of ['处理中','fixture fixture ','pri','vate 完成']){
+    pending+=token
+    const end=streamBoundary(pending)
+    out+=redact(pending.slice(0,end))
+    pending=pending.slice(end)
+    assert.ok(out.startsWith('处理中'))
+    assert.doesNotMatch(out,/fixture/)
+  }
+  assert.equal(out+redact(pending),'处理中[REDACTED] 完成')
+})
+
+test('REPL streaming displays text before message_stop and never prints the final answer twice',async t=>{
+  const cwd=tmp(t),seen=Promise.withResolvers<void>()
+  const server=createServer(async(req,res)=>{
+    req.resume()
+    res.writeHead(200,{'content-type':'text/event-stream'})
+    const stream=frames(message(say('ready for response')))
+    for(const event of stream.slice(0,4))res.write('data: '+JSON.stringify(event)+'\n\n')
+    await seen.promise
+    for(const event of stream.slice(4))res.write('data: '+JSON.stringify(event)+'\n\n')
+    res.end()
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const proc=spawn(process.execPath,[path.join(root,'src/cli.ts')],{cwd,env:{...childEnv(),HOME:cwd,USERPROFILE:cwd,
+    ANTHROPIC_BASE_URL:'http://127.0.0.1:'+(server.address() as any).port,ANTHROPIC_API_KEY:'mock-key'}})
+  const closed=once(proc,'close')
+  const timer=setTimeout(()=>{seen.resolve();proc.kill()},10000)
+  t.after(()=>{clearTimeout(timer);server.closeAllConnections();server.close()})
+  let out=''
+  proc.stdout.on('data',chunk=>{out+=chunk;if(out.includes('ready for '))seen.resolve()})
+  proc.stdin.end('hello\n/exit\n')
+  assert.equal((await closed)[0],0)
+  assert.equal(out.trim(),'ready for response')
+})
+
+test('partial background shell output is available before stop and completed logs spill in full',async t=>{
+  const jobs=new Jobs(),s=new Session({cwd:tmp(t)})
+  t.after(()=>jobs.close())
+  const shell=win?'PowerShell':'Bash'
+  const task:any=await jobs.run(shell,{command:win?'Write-Output running; Start-Sleep 30':'echo running; sleep 30',run_in_background:true},s)
+  const child=jobs.active.get(task.task_id).child
+  await once(child.stdout,'data',{signal:AbortSignal.timeout(10000)})
+  const partial:any=await jobs.output(task.task_id,false)
+  assert.match(partial.output,/running/)
+  assert.equal(partial.status,'running')
+  assert.equal((await jobs.stop(task.task_id)).status,'stopped')
+  assert.equal((await jobs.output(task.task_id)).status,'stopped')
+  const large:any=await jobs.run(shell,{command:win?"Write-Output ('a' * 31000)":"printf '%31000s' a",run_in_background:true},s)
+  const r:any=await jobs.output(large.task_id)
+  assert.equal(r.status,'completed')
+  assert.equal(r.output.length,30000)
+  assert.ok(fs.statSync(r.persistedOutputPath).size>=31000)
 })

@@ -2,8 +2,8 @@ Read|Read numbered lines from a file, optionally paging from a one-based offset.
 Edit|Replace an exact string in a file already fully read.|file_path! old_string! new_string! replace_all:b
 Write|Create a file or replace a fully read file.|file_path! content!
 Glob|Find paths matching a glob relative to path. Use ** for nested directories.|pattern! path offset:n head_limit:n
-Grep|Search text using a regular expression.|pattern! path glob context:n -i:b -A:n -B:n -C:n offset:n head_limit:n
-Bash|Execute a Bash command. Timeouts use milliseconds.|command! timeout:n run_in_background:b
+Grep|Regex search. output_mode defaults to files_with_matches. Choose content for lines or count for totals. Filter by type such as ts, py or go.|pattern! path glob output_mode type multiline:b -n:b context:n -i:b -A:n -B:n -C:n offset:n head_limit:n
+Bash|Execute a Bash command (POSIX/Git Bash; prefer PowerShell on Windows). Timeouts use milliseconds.|command! timeout:n run_in_background:b
 PowerShell|Run a PowerShell command without a profile.|command! timeout:n run_in_background:b
 ToolSearch|Discover additional tools by keyword or select:name. Use discovered tools on the next request.|query! max_results:n
 EnterPlanMode|Switch to read-only research.|

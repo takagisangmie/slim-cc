@@ -2,12 +2,12 @@
 
 [英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.351-slim.3`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.351-slim.4`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
 > 隶属 `slim-*` 洁净室精简编码代理家族
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.3` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.3` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.2` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.4` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.4` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.3` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
 ---
 
@@ -18,7 +18,7 @@
   - 配置优先级：CLI 参数（`--provider`、`--api-key`、`--base-url`、`--model`）→ 环境变量（`ANTHROPIC_*`、`OPENAI_*`、`DEEPSEEK_API_KEY`、`CLAUDE_PROVIDER`）→ 本地持久化凭据（`auth login [--global]` / `/login` / `/config`）。
   - 命令行输出、流式事件、日志与钩子均自动对活跃密钥动态脱敏。**彻底零遥测**：已移除全部遥测/OTLP 导出模块，不会向任何官方服务器上报数据。
 - **跨平台单文件开箱即用**
-  - 基于 Node 24 SEA 将全部 19 个 TypeScript 模块与 6 份提示词资源打入单个可执行文件，零 npm 运行时依赖，无需宿主机安装 Node.js、npm、Python 或 Git。
+  - 基于 Node 24 SEA 将全部 22 个 TypeScript 模块与 6 份提示词资源打入单个可执行文件，零 npm 运行时依赖，无需宿主机安装 Node.js、npm、Python 或 Git。
   - **Linux / macOS**：`Bash` 工具直接使用 `/bin/bash`（回退 `/bin/sh`）并通过进程组 `-pid` 回收子进程。`PowerShell` 工具需宿主机安装 `pwsh`。
   - **Windows**：`PowerShell` 工具按 `pwsh` → 系统自带 Windows PowerShell 5.1（UTF-8）→ `cmd.exe` 自动回退。`Bash` 工具需兼容的 Git Bash。
   - 无 Git 时工作树隔离自动回退为过滤后的目录副本（`dircopy`）。
@@ -29,7 +29,26 @@
 
 ---
 
-## 2.1.351-slim.3 的输出上限与提示词缓存
+## 项目中的日常使用
+
+请在受信任的项目中使用。命令钩子和 MCP 服务器可以启动本地程序。支持的配置依次从 `~/.claude-code-clone/settings.json`、`~/.claude/settings.json`、`.clone/settings.json`、`.claude/settings.json`、`.claude/settings.local.json` 加载。显式配置和命令行参数优先，权限列表和钩子逐层合并。项目设置不能重定向模型密钥。项目服务器写入 `.mcp.json` 的 `mcpServers` 字段，旧版 `.clone/mcp.json` 仍可使用。
+
+启动时采集工作目录、操作系统、命令解释器，以及可用的 Git 分支与简要状态。加载全局及项目的 `CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md`、规则和 `~/.claude/projects/<项目标识>/memory/MEMORY.md`。项目标识将绝对路径中的非英文字母和数字替换为短横线。输入 `/memory` 可查看来源，启动新会话可刷新快照。首轮默认发送 13 个核心工具，其他工具由 `ToolSearch` 按需加载。
+
+| 交互输入 | 功能 |
+|---|---|
+| `/init`、`/memory` | 创建项目指令模板，保留已有文件，或查看已加载的指令来源与记忆。 |
+| `@src/cart.js`、`@"带空格的文件"`、`!echo hello` | 附加带行号的文本文件，或执行本地命令，两者均经过工具权限检查。 |
+| `/diff`、`/rewind [N]` | 预览会话改动，或撤回最近 N 轮（默认一轮）的消息和 Write、Edit 产生的文件变化。新建文件会删除，检测到外部修改时停止恢复。命令行和独立子会话的改动不在回滚范围内。 |
+| `/clear`、`/compact [重点]` | 清空会话和检查点，保留磁盘文件，或按指定重点压缩对话。 |
+| `/cost`、`/mcp`、`/hooks`、`/agents`、`/skills` | 查看词元用量、缓存命中率和费用估算，或列出可用集成。实际计费以服务商为准。 |
+| `/review 改动` | 加载用户或项目中的 `.claude/commands/review.md`，用“改动”替换 `$ARGUMENTS`。 |
+
+Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选择 `content` 或 `count`，用 `type` 筛选文件类型，使用 `-n` 控制行号，使用 `multiline` 跨行匹配。命令默认超时 120 秒，上限 600 秒。预览默认 30,000 字符，上限 150,000 字符。使用 `TaskOutput` 获取后台输出，使用 `TaskStop` 停止任务。超长日志会返回完整文件路径。
+
+`PreToolUse`、`PostToolUse` 和 `PostToolUseFailure` 支持正则匹配工具名。退出码 2 会阻断并反馈标准错误。钩子可在 JSON 的 `hookSpecificOutput` 中返回 `permissionDecision`（`allow`、`ask`、`deny`）、`permissionDecisionReason`、`updatedInput` 和 `additionalContext`，修改后的参数仍须通过结构校验和权限检查。
+
+## 2.1.351-slim.4 的输出上限与提示词缓存
 
 两种协议每轮默认最多输出 **32,768 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
 
@@ -134,5 +153,5 @@ node --test tests/standalone.test.ts
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.3` 对应上游 `2.1.351`）。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.4` 对应上游 `2.1.351`）。
 - **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

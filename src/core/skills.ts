@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import os from 'node:os'
+import {globalDirs} from './config.ts'
 import path from 'node:path'
 import {canonical,read} from './shared.ts'
 
@@ -81,20 +81,19 @@ export function discoverSkills(cwd:string,extra:string[]=[]){
   const found=new Map<string,any>()
   const main=mainProject(cwd)
   const override=process.env.CLAUDE_SKILLS_DIR
-  const roots=override?[path.resolve(cwd,override)]:[path.join(os.homedir(),'.claude','skills')]
-  if(main)roots.push(path.join(main,'.claude','skills'))
-  for(const base of [...extra,cwd])roots.push(path.join(base,'.claude','skills'))
+  const globals=globalDirs()
+  const projects=main?[main,...extra,cwd]:[...extra,cwd]
+  const roots=[...globals,...projects.map(base=>path.join(base,'.claude'))]
   function add(file:string,fallback:string){
     if(!valid(file))return
     const meta=skillHeader(file),name=meta.name||fallback
     if(validName(name))found.set(name,{...meta,name,description:meta.description||'',path:file})
   }
-  for(const base of [...extra,cwd]){
-    const commands=path.join(base,'.claude','commands')
+  for(const dir of new Set(roots)){
+    const commands=path.join(dir,'commands')
     for(const e of entries(commands))if(e.isFile()&&e.name.endsWith('.md'))add(path.join(commands,e.name),e.name.slice(0,-3))
-  }
-  for(const root of roots)for(const e of entries(root)){
-    if(e.isDirectory())add(path.join(root,e.name,'SKILL.md'),e.name)
+    const root=override&&globals.includes(dir)?path.resolve(cwd,override):path.join(dir,'skills')
+    for(const e of entries(root))if(e.isDirectory())add(path.join(root,e.name,'SKILL.md'),e.name)
   }
   return found
 }
@@ -118,8 +117,8 @@ export function discoverAgents(cwd:string,inline:any={},extra:string[]=[]){
     if(data.isolation&&data.isolation!=='worktree')throw Error('Invalid agent isolation')
     found.set(name,{...data,name,tools})
   }
-  for(const root of [os.homedir(),...extra,cwd]){
-    const dir=path.join(root,'.claude','agents')
+  for(const root of [...globalDirs(),...[...extra,cwd].map(base=>path.join(base,'.claude'))]){
+    const dir=path.join(root,'agents')
     for(const e of entries(dir)){
       if(!e.isFile()||!e.name.endsWith('.md'))continue
       const {meta,body}=frontmatter(read(path.join(dir,e.name)))

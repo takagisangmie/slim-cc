@@ -6,13 +6,15 @@ import {resolveAuth,status,saveAuth,logout} from './core/auth.ts'
 import {discoverAgents,discoverSkills,skillList,extraDirectories} from './core/skills.ts'
 import {createProvider} from './providers/index.ts'
 import {Hooks} from './core/hooks.ts'
+import {settingsFor} from './core/config.ts'
+import {command,display,inlineFiles} from './core/repl.ts'
 import {Loop} from './core/loop.ts'
 import {modes} from './core/permissions.ts'
 import {redact,protectKey,safeJSON} from './core/guardrails.ts'
 import {readConfig,save,tokens,outputLimit} from './core/shared.ts'
 import {agents,worktree} from './tools/tasks.ts'
 
-const version='2.1.351-slim.3'
+const version='2.1.351-slim.4'
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai --api-key KEY --base-url URL --model NAME',
@@ -22,14 +24,15 @@ const help=[
  '--model NAME --mode, --permission-mode '+modes.join('|'),
  '--max-tokens N --max-turns N --max-budget-usd USD --add-dir PATH (repeatable) --system-prompt TEXT',
  '--append-system-prompt TEXT --continue --resume ID --fork-session --no-session-persistence --settings JSON|PATH',
- '/login /config /<skill-name> [args] /status /context /usage /model /permissions /rewind /compact /plan /retry /exit'
+ '/login /config /<skill-name> [args] /status /context /usage /model /permissions /plan /retry /exit',
+ '/init /memory /diff /clear /cost /mcp /hooks /agents /skills /compact [focus] /rewind [N] @file !command'
 ].join('\n')
 const print=(v:any)=>console.log(typeof v==='string'?redact(v):safeJSON(v))
 const local=path.resolve('.clone','mcp.json')
 function mcp(args:string[]){
   const [command,name,cmd,...argv]=args
   const servers=readConfig(local)
-  if(command==='list')return print(Object.keys(servers))
+  if(command==='list')return print(Object.keys(settingsFor(process.cwd()).mcpServers))
   if(!name||!/^[a-zA-Z0-9_-]+$/.test(name)||name.includes('__'))throw Error('Expected MCP server name')
   if(command==='add'&&cmd)servers[name]=/^https?:/.test(cmd)?{url:cmd}:{command:cmd,args:argv}
   else if(command==='remove')delete servers[name]
@@ -66,8 +69,8 @@ function parse(argv:string[]){
     }else if(['provider','apiKey','effort','model','mode','systemPrompt','appendSystemPrompt','resume','inputFormat','outputFormat'].includes(key))opts[key]=v
     else throw Error('Unknown option '+arg)
   }
-  const o:any={inputFormat:'text',outputFormat:'text',mcpServers:readConfig(local),...settings,...opts}
-  o.maxTokens=outputLimit(opts.maxTokens??process.env.CLAUDE_MAX_TOKENS??settings.maxTokens)
+  const o:any={inputFormat:'text',outputFormat:'text',...settingsFor(process.cwd(),settings),...opts}
+  o.maxTokens=outputLimit(opts.maxTokens??process.env.CLAUDE_MAX_TOKENS??o.maxTokens)
   if(!['text','stream-json'].includes(o.inputFormat)||!['text','json','stream-json'].includes(o.outputFormat))throw Error('Invalid format')
   return {o,prompt:words.join(' ')}
 }
@@ -126,19 +129,25 @@ async function main(args:string[]){
 }
 async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string){
   const s=loop.session
+  const ui=!o.print&&o.outputFormat==='text'&&o.inputFormat==='text'?display(loop):undefined
+  if(ui)loop.o.emit=ui.emit
   const interrupt=()=>loop.interrupt()
   process.on('SIGINT',interrupt)
   async function run(p:string,attachments?:any[]){
     const now=Date.now(),before=loop.turns
     let result='',is_error=false
-    try{result=await loop.turn(p,undefined,attachments)}catch(e:any){
+    ui?.reset()
+    try{
+      if(o.inputFormat==='text')p=await inlineFiles(loop,p)
+      result=await loop.turn(p,undefined,attachments)
+    }catch(e:any){
       result=e.message
       is_error=true
       if(o.print||e.message==='max_tokens_truncated')process.exitCode=1
     }
     const record={type:'result',subtype:is_error?'error':'success',is_error,result,session_id:s.id,num_turns:loop.turns-before,
       duration_ms:Date.now()-now,total_cost_usd:loop.billing.cost,usage:loop.billing}
-    if(o.outputFormat==='text')print(result)
+    if(o.outputFormat==='text'){if(is_error||!ui?.rendered())print(result)}
     else print(record)
   }
   try{
@@ -234,8 +243,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
           }
           else if(cmd==='/permissions'){if(modes.includes(v))loop.o.mode=v;print(loop.o.mode)}
           else if(cmd==='/plan'){loop.o.previousMode=loop.o.mode;print(loop.o.mode='plan')}
-          else if(cmd==='/rewind')print(s.rewind(loop.o.roots))
-          else if(cmd==='/compact'){await loop.compact();print('Compacted')}
+          else if(await command(loop,entry,print))continue
           else if(cmd==='/retry'){const p=loop.requeue();if(p)await run(p);else print('No recent interrupted prompt')}
           else if(entry)await run(entry)
         }catch(e:any){print(e.message)}

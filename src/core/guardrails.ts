@@ -10,6 +10,18 @@ const secrets=new Set<string>()
 export function protectKey(key?:string){
   if(typeof key==='string'&&key)secrets.add(key)
 }
+// Never flush a prefix of a registered key, even when it contains whitespace.
+export function streamBoundary(value:string){
+  if(/(?:api[_-]?key|password|secret|token|authorization)["']?\s*[:=]|-----BEGIN/i.test(value))return 0
+  let end=value.length
+  while(end>0&&!/[\s\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}。，！？]/u.test(value[end-1]))end--
+  for(const key of secrets){
+    for(let i=Math.max(0,end-key.length+1);i<end;i++){
+      if(value[i]===key[0]&&(key.startsWith(value.slice(i))||value.startsWith(key,i))){end=i;break}
+    }
+  }
+  return end
+}
 export function redact(text:string){
   const keys=[...secrets,process.env.ANTHROPIC_API_KEY,process.env.OPENAI_API_KEY,process.env.DEEPSEEK_API_KEY]
   for(const key of keys.filter(Boolean).sort((a,b)=>b!.length-a!.length)){

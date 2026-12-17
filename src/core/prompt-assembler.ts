@@ -1,38 +1,81 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
-import {read,template,labels} from './shared.ts'
+import {spawnSync} from 'node:child_process'
+import {globalDirs} from './config.ts'
+import {read,template,labels,childEnv,executable,canonical} from './shared.ts'
 import {discoverSkills,skillList,extraDirectories} from './skills.ts'
 import type {Session} from './session.ts'
 
 export const breakpoint='__SYSTEM_PROMPT_STATIC_BREAKPOINT__'
-export function instructions(cwd:string,globalDir=path.join(os.homedir(),'.claude-code-clone')){
-  const dirs=[]
+function sources(cwd:string,globalDir?:string){
+  const files=new Set<string>(),dirs:string[]=[]
+  const add=(file:string)=>{
+    if(fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()&&canonical(file)===file)files.add(file)
+  }
+  function rules(dir:string){
+    const folder=path.join(dir,'rules')
+    if(fs.statSync(folder,{throwIfNoEntry:false})?.isDirectory())
+      for(const f of fs.readdirSync(folder).sort())if(f.endsWith('.md'))add(path.join(folder,f))
+  }
+  for(const dir of globalDir?[globalDir]:globalDirs()){
+    add(path.join(dir,'CLAUDE.md'))
+    rules(dir)
+  }
   for(let d=cwd;;d=path.dirname(d)){
     dirs.unshift(d)
     if(path.dirname(d)===d)break
   }
-  const files=[]
-  for(const dir of [globalDir,...dirs]){
-    const main=path.join(dir,'CLAUDE.md')
-    files.push(fs.existsSync(main)?main:path.join(dir,'AGENTS.md'),path.join(dir,'CLAUDE.local.md'))
-    const rules=dir===globalDir?path.join(dir,'rules'):path.join(dir,'.claude','rules')
-    if(fs.existsSync(rules))files.push(...fs.readdirSync(rules).sort().filter(n=>n.endsWith('.md')).map(n=>path.join(rules,n)))
+  for(const dir of dirs){
+    const main=path.join(dir,'CLAUDE.md'),native=path.join(dir,'.claude','CLAUDE.md')
+    if(!fs.existsSync(main)&&!fs.existsSync(native))add(path.join(dir,'AGENTS.md'))
+    add(main)
+    add(native)
+    add(path.join(dir,'CLAUDE.local.md'))
+    rules(path.join(dir,'.claude'))
   }
-  return files.filter(p=>fs.existsSync(p)&&!fs.lstatSync(p).isSymbolicLink()).map(f=>f+'\n'+read(f)).join('\n')
+  return [...files]
+}
+const render=(files:string[])=>files.map(f=>f+'\n'+read(f)).join('\n')
+export function instructions(cwd:string,globalDir?:string){return render(sources(cwd,globalDir))}
+function repository(cwd:string){
+  let dir=cwd
+  while(!fs.existsSync(path.join(dir,'.git'))){
+    if(dir===path.dirname(dir))return 'not a repository'
+    dir=path.dirname(dir)
+  }
+  const git=executable('git')
+  if(!git)return 'Git unavailable'
+  const r=spawnSync(git,['--no-optional-locks','-c','core.fsmonitor=false','status','--short','--branch','--untracked-files=normal'],
+    {cwd,encoding:'utf8',windowsHide:true,env:childEnv(),timeout:2000,maxBuffer:1024*1024})
+  if(r.status!==0)return 'status unavailable'
+  const lines=r.stdout.trim().split(/\r?\n/)
+  return lines.slice(0,12).join('\n')+(lines.length>12?'\n…':'')
+}
+export function snapshot(session:Session,opts:any){
+  const cwd=session.cwd,files=sources(cwd,opts.globalDir)
+  const slug=cwd.replace(/[^a-zA-Z0-9]/g,'-')
+  const memory=opts.autoMemory===false?[]:[path.join(session.root,'MEMORY.md'),
+    ...globalDirs().map(dir=>path.join(dir,'projects',slug,'memory','MEMORY.md'))]
+    .filter(f=>fs.lstatSync(f,{throwIfNoEntry:false})?.isFile()&&canonical(f)===f)
+  const shell=process.platform==='win32'?'PowerShell':fs.existsSync('/bin/bash')?'bash':'sh'
+  const index=render(memory)
+  const env=[labels.context,'Working directory: '+cwd,'OS: '+os.platform()+' '+os.arch(),'Shell: '+shell,'Git: '+repository(cwd),index].join('\n')
+  return {files:[...files,...memory],memory:index,instructions:render(files),env}
 }
 export const reminder=(text:string)=>'<system-reminder>\n'+text+'\n</system-reminder>'
 export function assemble(session:Session,opts:any,names:string[],running:string[]=[]){
   const fixed=opts.systemPrompt??template('system.md')
-  const env=labels.context+'\n'+session.cwd+'\n'+session.memory()
+  const state=opts.snapshot??snapshot(session,opts)
+  const env=state.env
   const move=opts.moveContext&&!opts.systemPrompt
-  const deferred=opts.deferredNames?.filter((name:string)=>!names.includes(name))||[]
+  const deferred=opts.deferredNames||[]
   const skills=skillList(opts.skills??discoverSkills(session.cwd,extraDirectories(session.cwd,opts)))
   const agents=Array.from(opts.agentDefinitions?.values()||[],({name,description}:any)=>({name,description}))
-  const dynamic=[!opts.systemPrompt&&instructions(session.cwd,opts.globalDir),!move&&!opts.systemPrompt&&env,
-    labels.tools+' '+names.join(', '),
+  const dynamic=[!opts.systemPrompt&&state.instructions,!move&&!opts.systemPrompt&&env,
+    labels.tools+' '+(opts.initialTools??names).join(', '),
     skills.length&&names.includes('Skill')&&'Skills: '+JSON.stringify(skills),
-    agents.length&&names.includes('Agent')&&'Custom agents: '+JSON.stringify(agents),deferred.length&&labels.deferred+' '+deferred.join(', '),opts.appendSystemPrompt,opts.mode==='plan'&&template('plan.md')].filter(Boolean)
+    agents.length&&names.includes('Agent')&&'Custom agents: '+JSON.stringify(agents),deferred.length&&labels.deferred+' '+deferred.join(', '),opts.appendSystemPrompt].filter(Boolean)
   const sections=[fixed,breakpoint,...dynamic]
   const changed=[...session.readFileState].filter(([f,r])=>Math.floor(fs.statSync(f,{throwIfNoEntry:false})?.mtimeMs??-1)!==r.timestamp).map(([f])=>f)
   const notes=[changed.length&&labels.files+' '+changed.join(', '),running.length&&labels.running+' '+running.join(', '),
