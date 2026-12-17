@@ -2,12 +2,12 @@
 
 [英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.351-slim.2`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.351-slim.3`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
 > 隶属 `slim-*` 洁净室精简编码代理家族
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.2` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.2` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.1` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.3` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.3` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.2` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
 ---
 
@@ -29,7 +29,17 @@
 
 ---
 
-## 2.1.351-slim.1 的代理更新
+## 2.1.351-slim.3 的输出上限与提示词缓存
+
+两种协议每轮默认最多输出 **32,768 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
+
+两种协议的模型 HTTP 请求默认在 **10 分钟**（`600000` 毫秒）后超时，计时包含流式响应的接收时间。将环境变量设为 `CLAUDE_HTTP_TIMEOUT_MS=900000` 可让每次请求最多运行 15 分钟。`--settings` 中显式指定的 `timeout` 优先。超时值须为 1 至 2,147,483,647 之间的整数，单位为毫秒，超出范围时使用默认的 10 分钟。
+
+工具参数在输出时被截断，代理会保留完整的调用，向模型返回对应的工具错误，提示它把剩余工作拆成小批次重试。若达到上限时没有工具调用，代理会保留已有回复，每次用户输入最多自动续写两次。第三次仍然截断且没有工具调用时，程序会报告 `max_tokens_truncated`，并以非零状态码退出。续写计入轮次与费用限制。
+
+Anthropic 请求最多设置三个临时缓存断点，分别放在固定系统提示词、最后一项工具定义以及最新用户消息的最后一个非思考内容块上。用户消息的断点随请求移动，不写入会话历史。
+
+## 代理功能
 
 - 同一会话的各级子代理共享 **64 个后台并发名额**，总内存不超过 4 GiB 时默认为 **32 个**。可把 `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` 设为正整数来调整上限。超限时会立即返回错误。子代理可用启动后台任务时取得的任务编号调用 `TaskStop`，停止自己启动的后台代理。
 - 在技能文件头部设置 `context: fork`，技能会在独立对话中运行。`/技能名 参数` 和 `Skill` 工具都会返回子代理的最终答复。子代理继承父代理的权限限制。可用 `--add-dir 路径` 或 `permissions.additionalDirectories` 加入受信项目，从中发现技能与自定义代理。
@@ -124,5 +134,5 @@ node --test tests/standalone.test.ts
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.1` 对应上游 `2.1.351`）。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.3` 对应上游 `2.1.351`）。
 - **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

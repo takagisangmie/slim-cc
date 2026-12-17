@@ -1,5 +1,6 @@
 import {setTimeout as wait} from 'node:timers/promises'
-import {failure,Incomplete,noReplay} from './anthropic.ts'
+import {failure,Incomplete,noReplay,toolBlock} from './anthropic.ts'
+import {modelRequestSignal,outputLimit} from '../core/shared.ts'
 import {resolveAuth} from '../core/auth.ts'
 
 function textOf(value:any):string{
@@ -7,7 +8,7 @@ function textOf(value:any):string{
   if(Array.isArray(value))return value.filter(b=>b.type==='text').map(b=>b.text).join('\n')
   return value==null?'':JSON.stringify(value)
 }
-export function chatRequest(body:any){
+export function chatRequest(body:any,maxTokens?:number){
   const messages:any[]=[]
   if(body.system)messages.push({role:'system',content:textOf(body.system)})
   for(const m of body.messages||[]){
@@ -29,7 +30,8 @@ export function chatRequest(body:any){
     }
   }
   const tools=body.tools?.map((t:any)=>({type:'function',function:{name:t.name,description:t.description,parameters:t.input_schema}}))
-  return {messages,...(body.output_config?.effort?{reasoning_effort:body.output_config.effort}:{}),max_tokens:body.max_tokens??8192,...(tools?.length?{tools}:{})}
+  return {messages,...(body.output_config?.effort?{reasoning_effort:body.output_config.effort}:{}),
+    max_tokens:outputLimit(body.max_tokens===undefined?maxTokens:body.max_tokens),...(tools?.length?{tools}:{})}
 }
 async function completion(response:Response,event?:Function){
   const calls=new Map<number,any>()
@@ -76,17 +78,17 @@ async function completion(response:Response,event?:Function){
     if(!done&&!finish)throw new Incomplete('Incomplete stream')
   }else accept(await response.json())
   const content:any[]=[]
+  const limited=finish==='length'||finish==='max_tokens'
   if(thinking)content.push({type:'thinking',thinking})
   if(text)content.push({type:'text',text})
-  for(const [,call] of [...calls].sort(([a],[b])=>a-b)){
-    if(!call.name||!call.id)throw new Incomplete('Incomplete tool call')
-    let input
-    try{input=JSON.parse(call.args||'{}')}catch{throw new Incomplete('Invalid tool input')}
-    content.push({type:'tool_use',name:call.name,id:call.id,input})
+  const ordered=[...calls].sort(([a],[b])=>a-b)
+  for(const [,call] of ordered){
+    const block=toolBlock({type:'tool_use',name:call.name,id:call.id,input:call.args||'{}'},limited,call===ordered.at(-1)?.[1])
+    if(block)content.push(block)
   }
-  if(!content.length)throw new Incomplete('empty_response')
+  if(!content.length&&!limited)throw new Incomplete('empty_response')
   return {id,model,type:'message',role:'assistant',content,
-    stop_reason:calls.size?'tool_use':finish==='length'?'max_tokens':'end_turn',
+    stop_reason:limited?'max_tokens':calls.size?'tool_use':'end_turn',
     usage:{input_tokens:usage.prompt_tokens??0,output_tokens:usage.completion_tokens??0}}
 }
 export class OpenAICompat {
@@ -104,14 +106,14 @@ export class OpenAICompat {
   async send(body:any,ctx:any={}){
     if(!this.#key)throw Error('Missing OPENAI_API_KEY or DEEPSEEK_API_KEY')
     const url=this.baseURL+(/\/chat\/completions$/.test(this.baseURL)?'':/\/v1$/.test(this.baseURL)?'/chat/completions':'/v1/chat/completions')
-    const opts=this.#options,request=chatRequest(body)
+    const opts=this.#options,request=chatRequest(body,opts.maxTokens)
     let stream=opts.stream!==false,attempt=0
     for(;;){
       const model=ctx.model||this.model
       try{
         const res=await fetch(url,{method:'POST',redirect:'error',
           headers:{Authorization:'Bearer '+this.#key,'Content-Type':'application/json'},
-          signal:AbortSignal.any([AbortSignal.timeout(opts.timeout||120000),...(ctx.signal?[ctx.signal]:[])]),
+          signal:modelRequestSignal(opts.timeout,ctx.signal),
           body:JSON.stringify({...request,model,stream,...(stream?{stream_options:{include_usage:true}}:{})})})
         if(!res.ok){
           const raw=await res.text()

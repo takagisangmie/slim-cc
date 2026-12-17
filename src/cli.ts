@@ -9,10 +9,10 @@ import {Hooks} from './core/hooks.ts'
 import {Loop} from './core/loop.ts'
 import {modes} from './core/permissions.ts'
 import {redact,protectKey,safeJSON} from './core/guardrails.ts'
-import {readConfig,save,tokens} from './core/shared.ts'
+import {readConfig,save,tokens,outputLimit} from './core/shared.ts'
 import {agents,worktree} from './tools/tasks.ts'
 
-const version='2.1.351-slim.2'
+const version='2.1.351-slim.3'
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai --api-key KEY --base-url URL --model NAME',
@@ -20,7 +20,7 @@ const help=[
  'doctor | agents | mcp add <name> <command|url> [args...] | mcp list | mcp remove <name>',
  '--version --help -p --print --input-format text|stream-json --output-format text|json|stream-json',
  '--model NAME --mode, --permission-mode '+modes.join('|'),
- '--max-turns N --max-budget-usd USD --add-dir PATH (repeatable) --system-prompt TEXT',
+ '--max-tokens N --max-turns N --max-budget-usd USD --add-dir PATH (repeatable) --system-prompt TEXT',
  '--append-system-prompt TEXT --continue --resume ID --fork-session --no-session-persistence --settings JSON|PATH',
  '/login /config /<skill-name> [args] /status /context /usage /model /permissions /rewind /compact /plan /retry /exit'
 ].join('\n')
@@ -55,6 +55,7 @@ function parse(argv:string[]){
     if(v===undefined)throw Error('Value required for '+arg)
     if(key==='apiKey')protectKey(v)
     if(key==='settings')settings=v.trim().startsWith('{')?JSON.parse(v):readConfig(v,false)
+    else if(key==='maxTokens')opts.maxTokens=outputLimit(v)
     else if(key==='baseUrl')opts.baseURL=v
     else if(key==='agents')opts.agents=JSON.parse(v)
     else if(key==='addDir')(opts.addDir??=[]).push(v)
@@ -66,6 +67,7 @@ function parse(argv:string[]){
     else throw Error('Unknown option '+arg)
   }
   const o:any={inputFormat:'text',outputFormat:'text',mcpServers:readConfig(local),...settings,...opts}
+  o.maxTokens=outputLimit(opts.maxTokens??process.env.CLAUDE_MAX_TOKENS??settings.maxTokens)
   if(!['text','stream-json'].includes(o.inputFormat)||!['text','json','stream-json'].includes(o.outputFormat))throw Error('Invalid format')
   return {o,prompt:words.join(' ')}
 }
@@ -129,7 +131,11 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
   async function run(p:string,attachments?:any[]){
     const now=Date.now(),before=loop.turns
     let result='',is_error=false
-    try{result=await loop.turn(p,undefined,attachments)}catch(e:any){result=e.message;is_error=true;if(o.print)process.exitCode=1}
+    try{result=await loop.turn(p,undefined,attachments)}catch(e:any){
+      result=e.message
+      is_error=true
+      if(o.print||e.message==='max_tokens_truncated')process.exitCode=1
+    }
     const record={type:'result',subtype:is_error?'error':'success',is_error,result,session_id:s.id,num_turns:loop.turns-before,
       duration_ms:Date.now()-now,total_cost_usd:loop.billing.cost,usage:loop.billing}
     if(o.outputFormat==='text')print(result)

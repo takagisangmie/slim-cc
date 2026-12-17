@@ -48,14 +48,31 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.351-slim.2')
+  assert.equal(meta('--version'),'2.1.351-slim.3')
   assert.match(meta('--help'),/--permission-mode/)
+  assert.match(meta('--help'),/--max-tokens N/)
 })
 test('doctor runs with embedded Node, no project assets or user keys',()=>{
   const d=JSON.parse(meta('doctor'))
   assert.equal(d.platform,process.platform)
   assert.equal(d.node,process.version)
   assert.equal(d.apiKeyConfigured,false)
+})
+test('bare executable continues a limited response and moves the user breakpoint',async t=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'cutoff-'))
+  const o=await mock(t,{...message(say('partial')),stop_reason:'max_tokens'},ok)
+  const result=await runBinary(bin,cwd,environment(o),'finish',{},()=>false,()=>{})
+  assert.equal(result.result,'done')
+  assert.equal(result.num_turns,2)
+  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[32768,32768])
+  const [a,b]=o.requests.map(r=>r.body)
+  assert.deepEqual(a.system,b.system)
+  assert.deepEqual(a.tools,b.tools)
+  assert.equal(a.system[0].cache_control.type,'ephemeral')
+  assert.equal(a.tools.at(-1).cache_control.type,'ephemeral')
+  assert.equal(a.messages[0].content.at(-1).cache_control.type,'ephemeral')
+  assert.equal(b.messages[0].content.at(-1).cache_control,undefined)
+  assert.equal(b.messages.at(-1).content.at(-1).cache_control.type,'ephemeral')
 })
 test('real EXE stream-json: stale edit, native search, native shell spill, isolated dircopy',async t=>{
   const cwd=path.join(temp,'工程 space')

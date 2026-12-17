@@ -27,7 +27,7 @@ const root=path.resolve(import.meta.dirname,'..')
 const scratch=path.join(root,'.scratch')
 fs.mkdirSync(scratch,{recursive:true})
 process.env.HOME=process.env.USERPROFILE=path.join(scratch,'test-home')
-for(const key of Object.keys(process.env))if(/^(ANTHROPIC_|OPENAI_|DEEPSEEK_|CLAUDE_(PROVIDER|EFFORT|SKILLS_DIR|CODE_MAX_CONCURRENT_SUBAGENTS|CODE_RESTORE_CONFIG_FROM_BACKUP)|BASH_|OTEL_LOG_|CLAUDE_AUTOCOMPACT|MAX_MCP_OUTPUT_TOKENS)/.test(key))delete process.env[key]
+for(const key of Object.keys(process.env))if(/^(ANTHROPIC_|OPENAI_|DEEPSEEK_|CLAUDE_(MAX_TOKENS|HTTP_TIMEOUT_MS|PROVIDER|EFFORT|SKILLS_DIR|CODE_MAX_CONCURRENT_SUBAGENTS|CODE_RESTORE_CONFIG_FROM_BACKUP)|BASH_|OTEL_LOG_|CLAUDE_AUTOCOMPACT|MAX_MCP_OUTPUT_TOKENS)/.test(key))delete process.env[key]
 function tmp(t:any){
   const cwd=fs.mkdtempSync(path.join(scratch,'unit-'))
   t.after(()=>fs.rmSync(cwd,{recursive:true,force:true,maxRetries:5}))
@@ -38,14 +38,14 @@ function loop(t:any,opts:any={}){
   t.after(()=>l.close())
   return l
 }
-async function cli(cwd:string,opts:any,args:string[],input=''){
+async function cli(cwd:string,opts:any,args:string[],input='',expectedCode=0){
   const proc=spawn(process.execPath,[path.join(root,'src/cli.ts'),...args],{cwd,env:{...childEnv(),ANTHROPIC_API_KEY:opts.apiKey,ANTHROPIC_BASE_URL:opts.baseURL,ANTHROPIC_MODEL:opts.model,USERPROFILE:cwd,HOME:cwd,...opts.env}})
   let out='',err=''
   proc.stdout.on('data',b=>out+=b)
   proc.stderr.on('data',b=>err+=b)
   proc.stdin.end(input)
   const [code]=await once(proc,'close')
-  assert.equal(code,0,err+out)
+  assert.equal(code,expectedCode,err+out)
   return out.trim()
 }
 const ok=message(say('done'))
@@ -58,6 +58,7 @@ test('Messages path, headers and SSE text, thinking, tool input and usage',async
   assert.equal(headers['x-api-key'],opts.apiKey)
   assert.equal(headers['anthropic-version'],'2023-06-01')
   assert.equal(body.model,opts.model)
+  assert.equal(body.max_tokens,32768)
 })
 test('missing start and incomplete blocks each trigger one JSON retry',async t=>{
   for(const events of [frames(ok).slice(1),frames(ok).slice(0,3)]){
@@ -970,4 +971,201 @@ test('backup restoration is opt-in, validates JSON before replacing and preserve
   assert.equal(JSON.parse(await cli(cwd,{env},['doctor','--settings',settings])).model,'from-backup')
   save(settings+'.bak','{"model":"stale"}')
   assert.equal(JSON.parse(await cli(cwd,{env},['doctor','--settings',settings])).model,'from-backup')
+})
+
+test('both providers use a ten-minute HTTP deadline with environment and option overrides',async t=>{
+  const timeout=t.mock.method(AbortSignal,'timeout')
+  t.after(()=>{delete process.env.CLAUDE_HTTP_TIMEOUT_MS})
+  for(const [Provider,reply] of [[Anthropic,ok],[OpenAICompat,chatJSON('done')]] as const){
+    delete process.env.CLAUDE_HTTP_TIMEOUT_MS
+    const o=await mock(t,reply,reply,reply,reply,reply)
+    const provider=new Provider(o)
+    await provider.send({})
+    process.env.CLAUDE_HTTP_TIMEOUT_MS='900000'
+    await provider.send({})
+    await new Provider({...o,timeout:45678}).send({})
+    process.env.CLAUDE_HTTP_TIMEOUT_MS='0'
+    await provider.send({})
+    process.env.CLAUDE_HTTP_TIMEOUT_MS='2147483648'
+    await provider.send({})
+    assert.deepEqual(timeout.mock.calls.map(c=>c.arguments[0]),[600000,900000,45678,600000,600000])
+    timeout.mock.resetCalls()
+  }
+})
+
+test('model HTTP deadlines cover active SSE streams and preserve caller cancellation',async t=>{
+  const server=createServer((req,res)=>{
+    req.resume()
+    res.writeHead(200,{'content-type':'text/event-stream'})
+    const event=req.url?.endsWith('/messages')?frames(ok)[0]:{choices:[{delta:{content:'partial'}}]}
+    res.write('data: '+JSON.stringify(event)+'\n\n')
+    const heartbeat=setInterval(()=>res.write(': ping\n\n'),20)
+    res.on('close',()=>clearInterval(heartbeat))
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{
+    delete process.env.CLAUDE_HTTP_TIMEOUT_MS
+    server.closeAllConnections()
+    server.close()
+  })
+  const baseURL='http://127.0.0.1:'+(server.address() as any).port
+  for(const Provider of [Anthropic,OpenAICompat]){
+    const p=new Provider({apiKey:'local',baseURL,retries:0})
+    process.env.CLAUDE_HTTP_TIMEOUT_MS='1000'
+    const guard=new AbortController()
+    const watchdog=setTimeout(()=>guard.abort(),5000)
+    try{
+      let received=false
+      await assert.rejects(p.send({},{signal:guard.signal,event:()=>{received=true}}),{name:'TimeoutError'})
+      assert.ok(received)
+      process.env.CLAUDE_HTTP_TIMEOUT_MS='600000'
+      const cancel=new AbortController()
+      await assert.rejects(p.send({},{signal:AbortSignal.any([guard.signal,cancel.signal]),event:()=>cancel.abort()}),{name:'AbortError'})
+      assert.ok(cancel.signal.aborted)
+    }finally{clearTimeout(watchdog)}
+  }
+})
+
+test('output token limit precedence is CLI, environment, settings, then 32768',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok,ok,ok,ok)
+  const args=['-p','check','--no-session-persistence']
+  const settings=['--settings','{"maxTokens":12000}']
+  const env={CLAUDE_MAX_TOKENS:'15000'}
+  await cli(cwd,o,args)
+  await cli(cwd,o,[...args,...settings])
+  await cli(cwd,{...o,env},[...args,...settings])
+  await cli(cwd,{...o,env},[...args,'--max-tokens','20000',...settings])
+  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[32768,12000,15000,20000])
+  for(const v of ['0','-2','2.1','1e3','9007199254740992']){
+    await assert.rejects(cli(cwd,o,[...args,'--max-tokens',v]),/positive integer/)
+  }
+  await assert.rejects(cli(cwd,{...o,env:{CLAUDE_MAX_TOKENS:'invalid'}},args),/positive integer/)
+  await assert.rejects(cli(cwd,o,[...args,'--settings','{"maxTokens":false}']),/positive integer/)
+  assert.equal(o.requests.length,4)
+})
+
+test('max_tokens in message_delta keeps complete calls and recovers partial JSON without replay',async t=>{
+  const good=use('Write',{file_path:'first.txt',content:'first'})
+  const bad=use('Write',{file_path:'second.txt',content:'incomplete'})
+  const events=frames(message(good,bad))
+  events[0].message.stop_reason=null
+  events.at(-2).delta.stop_reason='max_tokens'
+  events.at(-2).usage.output_tokens=8192
+  const chunks=events.filter(e=>e.index===1&&e.type==='content_block_delta')
+  chunks.at(-1).delta.partial_json=chunks.at(-1).delta.partial_json.slice(0,-2)
+  const retry=use('Write',{file_path:'second.txt',content:'completed'})
+  const o=await mock(t,{events},message(retry),ok),log:any[]=[]
+  const l=loop(t,{...o,mode:'acceptEdits',emit:(e:any)=>log.push(e)})
+  assert.equal(await l.turn('write both'),'done')
+  assert.deepEqual(o.requests.map(r=>r.body.stream),[true,true,true])
+  assert.equal(l.billing.output,8196)
+  assert.equal(log.find(e=>e.type==='assistant').message.stop_reason,'max_tokens')
+  assert.deepEqual(log.filter(e=>e.type==='tool_use').map(e=>e.id),[good.id,retry.id])
+  const [,assistant,user]=o.requests[1].body.messages
+  assert.deepEqual(assistant.content,[good,{...bad,input:{}}])
+  assert.equal(user.content[0].is_error,false)
+  assert.equal(user.content[1].tool_use_id,bad.id)
+  assert.equal(user.content[1].is_error,true)
+  assert.match(user.content[1].content,/max_tokens.*1–2 files/)
+  assert.equal(fs.readFileSync(path.join(l.session.cwd,'first.txt'),'utf8'),'first')
+  assert.equal(fs.readFileSync(path.join(l.session.cwd,'second.txt'),'utf8'),'completed')
+})
+
+test('explicit max_tokens handles open blocks and non-streaming partial tool arguments',async t=>{
+  const call=use('Write',{})
+  const cut={...message(call),stop_reason:'max_tokens'}
+  const events=frames(cut).filter(e=>!['content_block_stop','message_stop'].includes(e.type))
+  events[2].delta.partial_json='{"file_path":"cut'
+  for(const step of [{events},{json:cut},{json:{...cut,content:[{...call,input:'{"file_path":'}]}}]){
+    const o=await mock(t,step,ok)
+    const l=loop(t,{...o,stream:!!step.events})
+    assert.equal(await l.turn('recover'),'done')
+    assert.deepEqual(o.requests.map(r=>r.body.stream),[!!step.events,!!step.events])
+    const result=o.requests[1].body.messages.at(-1).content[0]
+    assert.equal(result.tool_use_id,call.id)
+    assert.equal(result.is_error,true)
+    assert.match(result.content,/max_tokens/)
+  }
+})
+
+test('two no-tool continuations per prompt preserve reasoning and reset after success',async t=>{
+  const thought={type:'thinking',thinking:'partial',signature:'sig'}
+  const cut={...message(thought),stop_reason:'max_tokens'}
+  const empty={...message(),stop_reason:'max_tokens'}
+  const o=await mock(t,cut,empty,ok,cut,cut,ok)
+  const l=loop(t,o)
+  for(const prompt of ['first','second'])assert.equal(await l.turn(prompt),'done')
+  assert.equal(o.requests.length,6)
+  assert.ok(o.requests.every(r=>r.body.stream))
+  const history=o.requests[1].body.messages
+  assert.deepEqual(history[1],{role:'assistant',content:[thought]})
+  assert.equal(history[2].role,'user')
+  assert.match(history[2].content[0].text,/Call tools directly.*1–2 files.*do not repeat/)
+  assert.equal(l.session.messages.length,12)
+})
+
+test('three consecutive cutoffs fail the CLI with exit 1 and max_tokens_truncated',async t=>{
+  const cut={...message(say('partial')),stop_reason:'max_tokens'}
+  const o=await mock(t,cut,cut,cut,ok)
+  const record=JSON.parse(await cli(tmp(t),o,['-p','finish','--output-format','json'],'',1))
+  assert.equal(record.is_error,true)
+  assert.equal(record.result,'max_tokens_truncated')
+  assert.equal(record.num_turns,3)
+  assert.equal(o.requests.length,3)
+  assert.equal(o.requests[2].body.messages.length,5)
+})
+
+test('OpenAI length cutoff preserves recoverable tool errors and respects max_tokens',async t=>{
+  const partial={choices:[{finish_reason:'length',delta:{tool_calls:[
+    {id:'op',function:{name:'Write',arguments:'{"content":'}}
+  ]}}]}
+  const done={json:{choices:[{finish_reason:'stop',message:{content:'fixed'}}]}}
+  const o=await mock(t,{events:[partial],done:true},done,done,done)
+  const l=loop(t,{...o,provider:'openai'})
+  assert.equal(await l.turn('test'),'fixed')
+  assert.match(o.requests[1].body.messages.at(-1).content,/max_tokens/)
+  assert.equal(o.requests[1].body.messages.at(-1).tool_call_id,'op')
+  const p=new OpenAICompat({...o,maxTokens:5000})
+  await p.send({})
+  await p.send({max_tokens:6000})
+  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[32768,32768,5000,6000])
+  assert.ok(o.requests.every(r=>r.body.stream&&!JSON.stringify(r.body).includes('"cache_control"')))
+})
+
+test('Anthropic moves only the latest user cache marker without mutating input or history',async t=>{
+  const o=await mock(t,ok,ok,ok)
+  const p=new Anthropic(o)
+  const marker={cache_control:{type:'ephemeral'}}
+  const stale=(b:any)=>({...b,...marker})
+  const thought=stale({type:'thinking',thinking:'secret'})
+  const tool=(name:string)=>({name,input_schema:{type:'object'}})
+  const body={
+    system:[stale(say('fixed')),stale(say('dynamic'))],
+    tools:[stale(tool('Read')),tool('Write')],
+    messages:[
+      {role:'user',content:[stale(say('old'))]},
+      {role:'assistant',content:[thought,stale(say('response'))]},
+      {role:'user',content:[say('new'),say('last'),thought]}
+    ]
+  }
+  const original=structuredClone(body)
+  await p.send(body)
+  assert.deepEqual(body,original)
+  await p.send({...body,messages:[...body.messages,{role:'assistant',content:[say('next')]},{role:'user',content:'move'}]})
+  await p.send({system:'compact',tools:[],messages:[{role:'user',content:[thought]}]})
+  const [a,b,c]=o.requests.map(r=>r.body)
+  for(const request of [a,b]){
+    assert.equal(JSON.stringify(request).match(/"cache_control"/g)?.length,3)
+    assert.deepEqual(request.system,[stale(say('fixed')),say('dynamic')])
+    assert.deepEqual(request.tools,[tool('Read'),stale(tool('Write'))])
+    assert.deepEqual(request.messages[0].content,[say('old')])
+    assert.deepEqual(request.messages[1].content[0],{type:'thinking',thinking:'secret'})
+  }
+  assert.deepEqual(a.messages[2].content[1],stale(say('last')))
+  assert.deepEqual(b.messages[2].content[1],say('last'))
+  assert.deepEqual(b.messages.at(-1).content,[stale(say('move'))])
+  assert.deepEqual(c.system,[stale(say('compact'))])
+  assert.doesNotMatch(JSON.stringify(c.messages),/cache_control/)
+  assert.deepEqual(body,original)
 })

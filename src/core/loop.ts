@@ -10,7 +10,7 @@ import {assemble,reminder} from './prompt-assembler.ts'
 import {Hooks} from './hooks.ts'
 import {permission,readOnly,modes} from './permissions.ts'
 import {redact} from './guardrails.ts'
-import {positive,labels,template,tokens,type Message} from './shared.ts'
+import {positive,outputLimit,labels,template,tokens,type Message} from './shared.ts'
 
 export function subagentLimit(env=process.env,memory=os.totalmem()){
   return positive(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS,memory<=4*1024**3?32:64)
@@ -50,10 +50,11 @@ export class Loop {
   mcpQueue:string[]=[]
   constructor(opts:any={},parent?:Loop){
     this.concurrency=parent?.concurrency??{active:0,limit:subagentLimit()}
+    const maxTokens=outputLimit(opts.maxTokens)
     this.session=new Session(opts)
     const s=this.session
     const extra=extraDirectories(s.cwd,opts)
-    this.o={mode:'default',maxTurns:50,maxBudgetUsd:Infinity,mail:new Map(),...opts,cwd:s.cwd,sessionId:s.id,
+    this.o={mode:'default',maxTurns:50,maxBudgetUsd:Infinity,mail:new Map(),...opts,maxTokens,cwd:s.cwd,sessionId:s.id,
       addDir:extra,roots:[s.cwd,...extra]}
     if(!modes.includes(this.o.mode))throw Error('Invalid mode')
     this.billing=opts.billing||{cost:0,input:0,output:0}
@@ -136,7 +137,7 @@ export class Loop {
     }
     this.lastPool=key
     mark('system')
-    const headers={model:ctx.model||o.agentModel||this.provider.model,max_tokens:o.maxTokens||8192}
+    const headers={model:ctx.model||o.agentModel||this.provider.model,max_tokens:o.maxTokens}
     mark('headers')
     if(prompt.first)messages[0].content.unshift(text(prompt.first))
     mark('cache_break_record')
@@ -225,6 +226,7 @@ export class Loop {
     }
     try{
       this.check()
+      if(b.truncated)return finish('Tool arguments were truncated by max_tokens. Retry only the unfinished work, writing 1–2 files at a time with shorter content.',true)
       if(!schema)throw Error('Unknown or deferred tool. Use ToolSearch first.')
       validate(schema,input)
       const pre=await this.hook('PreToolUse',data())
@@ -280,7 +282,7 @@ export class Loop {
     const controller=this.controller=new AbortController()
     const abort=()=>controller.abort()
     signal?.addEventListener('abort',abort,{once:true})
-    let fresh=true
+    let fresh=true,continuations=0
     try{
       await this.hook('UserPromptSubmit',{prompt,attachments:attachmentMetadata(attachments)})
       s.append({role:'user',content:[text(prompt)]})
@@ -290,7 +292,7 @@ export class Loop {
         await this.hook('Stop',{last_assistant_message:result})
         return result
       }
-      const W=o.effectiveWindow??((o.contextWindow||200000)-reserve(o.maxTokens||8192))
+      const W=o.effectiveWindow??((o.contextWindow||200000)-reserve(o.maxTokens))
       for(let step=0;step<o.maxTurns;step++){
         this.turns++
         this.check()
@@ -298,10 +300,24 @@ export class Loop {
         if(tokens(s.messages)>=Math.min(threshold(W,o.compactAtMost),o.autoCompactWindow??Infinity))await this.compact(c,ctx,false)
         const msg=await this.request(this.build(ctx),ctx)
         this.emit('assistant',{message:msg})
-        const assistant:Message={role:'assistant',content:msg.content}
         const calls=msg.content.filter((b:any)=>b.type==='tool_use')
+        // Internal recovery markers must never reach the API or persisted history.
+        const content=msg.content.map((b:any)=>{
+          if(b.type!=='tool_use'||!b.truncated)return b
+          const {truncated,...call}=b
+          return call
+        })
+        if(!content.length&&msg.stop_reason==='max_tokens')content.push(text('[Output truncated by max_tokens]'))
+        const assistant:Message={role:'assistant',content}
         if(!calls.length){
           s.append(assistant)
+          if(msg.stop_reason==='max_tokens'){
+            if(continuations>=2)throw Error('max_tokens_truncated')
+            continuations++
+            fresh=false
+            s.append({role:'user',content:[text('Continue from the max_tokens cutoff. Call tools directly, write 1–2 files at a time, and do not repeat completed work.')]})
+            continue
+          }
           await this.hook('Stop',{last_assistant_message:prose(msg)})
           if(o.autoMemory)s.remember(redact(prose(msg).split('\n')[0].slice(0,200)))
           return prose(msg)

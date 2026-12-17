@@ -2,12 +2,12 @@
 
 [English](README.md) | [Simplified Chinese](README.zh-CN.md)
 
-**`slim-cc` (`2.1.351-slim.2`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
+**`slim-cc` (`2.1.351-slim.3`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
 
 > Part of the `slim-*` clean-room coding agent family
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.2` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.2` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.1` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.3` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.3` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.2` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
 
 ---
 
@@ -29,7 +29,17 @@
 
 ---
 
-## Agent updates in 2.1.351-slim.1
+## Output limits and prompt caching in 2.1.351-slim.3
+
+Both providers default to **32,768 output tokens** per model turn. Choose a positive integer within your model's output limit. The CLI flag `--max-tokens 20000` takes precedence over `CLAUDE_MAX_TOKENS`, followed by the `maxTokens` field in `--settings` (for example, `{"maxTokens":20000}`).
+
+Each model HTTP request has a **10-minute timeout** (`600000` ms), including time spent streaming the response. Set `CLAUDE_HTTP_TIMEOUT_MS=900000` to allow 15 minutes per attempt. An explicit `timeout` in `--settings` takes precedence. Values outside the integer range 1–2,147,483,647 ms fall back to 10 minutes.
+
+When output runs out mid-call, the agent keeps complete calls and returns a tool error for incomplete arguments so the model can retry the unfinished work in smaller batches. If the model runs out of tokens without calling a tool, the agent keeps the partial reply and requests up to two continuations per user prompt. A third cutoff without a tool call returns `max_tokens_truncated` and a nonzero exit code. Continuations count toward the turn and cost limits.
+
+Anthropic requests use up to three ephemeral cache breakpoints on the fixed system prompt, the last tool definition and the last non-thinking block of the latest user message. The user breakpoint moves with each request and stays out of saved history.
+
+## Agent features
 
 - A session shares **64 concurrent background subagents** across all levels, or **32** on hosts with 4 GiB of memory or less. Set `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` to a positive integer to override the default. An excess request fails immediately. A subagent can use `TaskStop` with the task ID it received when it started a background agent.
 - A skill with `context: fork` runs in a separate conversation. Both `/skill-name args` and the `Skill` tool return the child’s final answer. The child inherits the parent’s permission restrictions. Use `--add-dir PATH` or `permissions.additionalDirectories` to discover skills and agents in additional trusted projects.
@@ -124,5 +134,5 @@ Use `node scripts/build-sea.mjs --out PATH` to write only to a custom path. [Git
 
 ## Versioning & Disclaimer
 
-- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.1` tracks upstream `2.1.351`).
+- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.3` tracks upstream `2.1.351`).
 - **Disclaimer**. This is an independent clean-room implementation for research and local API-key usage. **Not affiliated with, endorsed by, or sponsored by Anthropic.** No proprietary binaries, source code, or prompts from any commercial product are included. Licensed under [MIT](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

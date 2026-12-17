@@ -29,6 +29,19 @@ export function executable(name:string,env=process.env){
 export const labels = JSON.parse(template('reminders.json'))
 export const sha = (data:string|Buffer) => createHash('sha256').update(data).digest('hex')
 export const positive = (v:any,d:number) => Number.isSafeInteger(+v) && +v>0 ? +v : d
+export function modelRequestSignal(timeout?:number,signal?:AbortSignal){
+  const fallback=600000
+  const ms=positive(timeout??process.env.CLAUDE_HTTP_TIMEOUT_MS,fallback)
+  // Larger delays overflow Node's timer range and fire almost immediately.
+  const deadline=AbortSignal.timeout(ms<=0x7fffffff?ms:fallback)
+  return signal?AbortSignal.any([deadline,signal]):deadline
+}
+export function outputLimit(value:unknown=process.env.CLAUDE_MAX_TOKENS??32768){
+  const n=typeof value==='string'&&/^\d+$/.test(value)?Number(value):value
+  if(typeof n!=='number'||!Number.isSafeInteger(n)||n<=0)
+    throw Error('Invalid --max-tokens / CLAUDE_MAX_TOKENS / maxTokens (expected a positive integer)')
+  return n
+}
 export const tokens = (obj:any) => Math.ceil(Buffer.byteLength(JSON.stringify(obj))/4)
 export function canonical(p:string):string {
   p=path.resolve(p)
