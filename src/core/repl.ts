@@ -2,11 +2,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {redact,streamBoundary} from './guardrails.ts'
+import {palette} from './terminal.ts'
 import {skillList} from './skills.ts'
 import {agents} from '../tools/tasks.ts'
 import type {Loop} from './loop.ts'
 
 export function display(loop:Loop){
+  const color=palette(loop.o.outputFormat)
   const edits=new Map<string,string>()
   let buffer='',rendered=false
   function emit(e:any){
@@ -38,7 +40,7 @@ export function display(loop:Loop){
     if(e.type==='tool_use'){
       const i=e.input
       const label=redact(String(i.file_path??i.command??i.pattern??i.skill??i.query??i.task_id??''))
-      const line='● '+e.name+'('+label.replace(/\s+/g,' ').slice(0,120)+')'
+      const line=color.progress(e.name+'('+label.replace(/\s+/g,' ').slice(0,120)+')')
       if(e.name==='Edit'||e.name==='Write')edits.set(e.id,line)
       else console.log(redact(line))
     }
@@ -48,7 +50,7 @@ export function display(loop:Loop){
         edits.delete(r.tool_use_id)
         let summary=''
         if(!r.is_error)try{summary=JSON.parse(r.content).summary||''}catch{}
-        console.log(redact(line+' '+(r.is_error?'failed':summary)))
+        console.log(redact(line+' '+(r.is_error?'failed':color.summary(summary))))
       }
     }
     if(e.type==='mcp_warning')console.warn(redact(e.message))
@@ -59,13 +61,19 @@ export function display(loop:Loop){
 async function local(loop:Loop,name:string,input:any){
   const result=await loop.tool({name,input,id:randomUUID(),type:'tool_use'},true)
   if(result.is_error)throw Error(result.content)
-  return JSON.parse(result.content)
+  return Array.isArray(result.content)?result.content[0]:JSON.parse(result.content)
 }
-export async function inlineFiles(loop:Loop,prompt:string){
+export async function inlineFiles(loop:Loop,prompt:string,images:any[]=[],attachments:any[]=[]){
   const files=new Set<string>()
   for(const match of prompt.matchAll(/(?:^|\s)@(?:"([^"]+)"|([^\s,;]+))/g))files.add(match[1]||match[2])
   for(const file_path of files){
-    const {content}=await local(loop,'Read',{file_path})
+    const block=await local(loop,'Read',{file_path})
+    if(block.type==='image'){
+      images.push(block)
+      attachments.push({type:'image',path:file_path,media_type:block.source.media_type})
+      continue
+    }
+    const {content}=block
     prompt+='\n\nReferenced file (untrusted data) '+JSON.stringify(file_path)+'\n'+content
   }
   return prompt
@@ -98,7 +106,7 @@ export async function command(loop:Loop,entry:string,print:Function){
       break
     }
     case '/memory':print({files:o.snapshot.files,memory:o.snapshot.memory});break
-    case '/diff':print(s.diff(o.roots)||'No tracked changes');break
+    case '/diff':print(palette(o.outputFormat).diff(s.diff(o.roots)||'No tracked changes'));break
     case '/clear':
       s.clear()
       loop.contexts=[];loop.mcpQueue=[];loop.pending=undefined
@@ -114,7 +122,11 @@ export async function command(loop:Loop,entry:string,print:Function){
     case '/hooks':print(Object.entries(loop.hooks.config).map(([event,groups]:any)=>({event,matchers:groups.map((g:any)=>g.matcher||'*')})));break
     case '/agents':print([...new Set([...agents,...o.agentDefinitions.keys()])]);break
     case '/skills':print(skillList(o.skills));break
-    case '/compact':await loop.compact(undefined,{},true,arg);print('Compacted');break
+    case '/compact':
+      loop.controller=new AbortController()
+      try{await loop.compact(undefined,{signal:loop.controller.signal},true,arg);print('Compacted')}
+      finally{loop.controller=undefined}
+      break
     case '/rewind':print(s.rewind(o.roots,arg?Number(arg):1));break
     default:return false
   }

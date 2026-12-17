@@ -2,12 +2,12 @@
 
 [English](README.md) | [Simplified Chinese](README.zh-CN.md)
 
-**`slim-cc` (`2.1.351-slim.4`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
+**`slim-cc` (`2.1.351-slim.5`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
 
 > Part of the `slim-*` clean-room coding agent family
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.4` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.4` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.3` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.5` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.5` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.4` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
 
 ---
 
@@ -18,7 +18,7 @@
   - Settings are applied in descending order of priority, from CLI flags (`--provider`, `--api-key`, `--base-url`, `--model`) to environment variables (`ANTHROPIC_*`, `OPENAI_*`, `DEEPSEEK_API_KEY`, `CLAUDE_PROVIDER`) to saved profiles (`auth login [--global]` / `/login` / `/config`).
   - Dynamic secret redaction across CLI output, streams, logs, and hooks. **Zero telemetry**: all OTLP/telemetry export code is removed and no data is ever sent to vendor servers.
 - **Single-File Cross-Platform Executable**
-  - Node 24 SEA bundles all 22 TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
+  - Node 24 SEA bundles all 25 TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
   - On **Linux and macOS**, the `Bash` tool uses `/bin/bash` (falling back to `/bin/sh`) and cleans up process groups via `-pid`. `PowerShell` requires `pwsh`.
   - On **Windows**, the `PowerShell` tool falls back `pwsh` → built-in Windows PowerShell 5.1 (UTF-8) → `cmd.exe`. `Bash` requires a compatible Git Bash installation.
   - Worktree isolation automatically falls back to a filtered directory copy (`dircopy`) when Git is unavailable.
@@ -33,7 +33,7 @@
 
 Use trusted projects. Command hooks and MCP servers can run local programs. The CLI loads supported settings in order from `~/.claude-code-clone/settings.json`, `~/.claude/settings.json`, `.clone/settings.json`, `.claude/settings.json`, then `.claude/settings.local.json`. Explicit settings and flags take priority. Permission lists and hooks accumulate. Project settings cannot redirect your model API key. Define project servers under `mcpServers` in `.mcp.json`. Legacy `.clone/mcp.json` entries still work.
 
-At startup the agent captures the directory, OS, shell, Git branch and short status when available. It loads global and project `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, rules, and `~/.claude/projects/<project-slug>/memory/MEMORY.md`. The slug replaces non-alphanumeric path characters with hyphens. Use `/memory` to inspect sources. Start a new session to refresh the snapshot. The default request carries 13 core tools. Use `ToolSearch` to add deferred tools when needed.
+At startup the agent captures the directory, OS, shell, Git branch and short status when available. It loads global and project `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, rules, and `~/.claude/projects/<project-slug>/memory/MEMORY.md`. The slug replaces non-alphanumeric path characters with hyphens. Use `/memory` to inspect sources. Start a new session to refresh the snapshot. Project instructions stop at the nearest Git root. Outside Git, only the working directory and global sources apply. Each session advertises 12 or 13 core tools based on which shells are available at startup. Set `CLAUDE_CODE_GIT_BASH_PATH` to a working Git Bash executable to enable it on Windows. Use `ToolSearch` to add deferred tools when needed.
 
 | Interactive input | Effect |
 |---|---|
@@ -48,7 +48,14 @@ Grep defaults to `files_with_matches`. Choose `output_mode` of `content` or `cou
 
 Tool hooks accept regular expression matchers on `PreToolUse`, `PostToolUse` and `PostToolUseFailure`. Exit code 2 blocks the action and returns stderr. JSON output can include `hookSpecificOutput` with `permissionDecision` (`allow`, `ask`, `deny`), `permissionDecisionReason`, `updatedInput` and `additionalContext`. Updated arguments pass schema and permission checks again.
 
-## Output limits and prompt caching in 2.1.351-slim.4
+## Images, web pages and structured answers
+
+- Use `@screenshot.png` or ask the agent to `Read` a PNG, JPEG, GIF or WebP image up to 5 MiB. The client checks the extension and signature. The configured model receives the image in its native request format. History and progress logs omit image bytes, so reattach images after resuming a session.
+- Discover `WebFetch` with `ToolSearch`. It uses tool permissions, accepts public HTTP and HTTPS destinations, checks DNS answers, pins the selected address and rejects redirects. Optional `allowedDomains` and `deniedDomains` further restrict destinations. It extracts readable HTML text with default limits of 15 seconds, 512 KiB and 30,000 characters. Treat page content as untrusted.
+- Use `--effort low|medium|high|max` or `CLAUDE_EFFORT` to request reasoning effort. When unspecified the client omits that field. For example, run `slim-cc -p --effort high --json-schema result.json "Summarize the tests"`. The schema can also be inline JSON. The client requests one correction if validation fails, then exits nonzero on a second failure. JSON output includes `structured_output`. The built-in validator covers objects, arrays, primitives, common bounds, patterns, enums, alternatives and local references. Unsupported keywords produce an error.
+- Interactive terminals color tool progress and diffs. Set `NO_COLOR` to disable coloring. Pipes and JSON output stay plain. Ctrl+C interrupts the active request or foreground command. Press Ctrl+C twice at an idle prompt or type `/exit` to quit.
+
+## Output limits and prompt caching in 2.1.351-slim.5
 
 Both providers default to **32,768 output tokens** per model turn. Choose a positive integer within your model's output limit. The CLI flag `--max-tokens 20000` takes precedence over `CLAUDE_MAX_TOKENS`, followed by the `maxTokens` field in `--settings` (for example, `{"maxTokens":20000}`).
 
@@ -153,5 +160,5 @@ Use `node scripts/build-sea.mjs --out PATH` to write only to a custom path. [Git
 
 ## Versioning & Disclaimer
 
-- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.4` tracks upstream `2.1.351`).
+- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.5` tracks upstream `2.1.351`).
 - **Disclaimer**. This is an independent clean-room implementation for research and local API-key usage. **Not affiliated with, endorsed by, or sponsored by Anthropic.** No proprietary binaries, source code, or prompts from any commercial product are included. Licensed under [MIT](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

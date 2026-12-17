@@ -1,5 +1,5 @@
 import {protectKey} from '../core/guardrails.ts'
-import {modelRequestSignal,outputLimit} from '../core/shared.ts'
+import {modelRequestSignal,outputLimit,effortLevel} from '../core/shared.ts'
 import {setTimeout as wait} from 'node:timers/promises'
 
 const terminal = /dlp_request_denied|safety_monitor_blocked|tool_history_mismatch/
@@ -137,6 +137,8 @@ export class Anthropic {
   async send(body:any,ctx:any={}){
     if(!this.#key)throw Error('Missing ANTHROPIC_API_KEY')
     const request=cachedBody(body)
+    const effort=effortLevel(body.output_config?.effort??this.options.effort)
+    if(effort)request.output_config={...body.output_config,effort}
     request.max_tokens=outputLimit(body.max_tokens===undefined?this.options.maxTokens:body.max_tokens)
     let stream=this.options.stream!==false,attempt=0
     for(;;){

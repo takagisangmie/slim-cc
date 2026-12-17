@@ -1,6 +1,6 @@
 import {setTimeout as wait} from 'node:timers/promises'
 import {failure,Incomplete,noReplay,toolBlock} from './anthropic.ts'
-import {modelRequestSignal,outputLimit} from '../core/shared.ts'
+import {modelRequestSignal,outputLimit,effortLevel} from '../core/shared.ts'
 import {resolveAuth} from '../core/auth.ts'
 
 function textOf(value:any):string{
@@ -8,7 +8,8 @@ function textOf(value:any):string{
   if(Array.isArray(value))return value.filter(b=>b.type==='text').map(b=>b.text).join('\n')
   return value==null?'':JSON.stringify(value)
 }
-export function chatRequest(body:any,maxTokens?:number){
+export function chatRequest(body:any,maxTokens?:number,level?:string){
+  const effort=effortLevel(body.output_config?.effort??level)
   const messages:any[]=[]
   if(body.system)messages.push({role:'system',content:textOf(body.system)})
   for(const m of body.messages||[]){
@@ -23,14 +24,24 @@ export function chatRequest(body:any,maxTokens?:number){
       messages.push({role:'assistant',content:content||null,...(tool_calls.length?{tool_calls}:{}),
         ...(reasoning_content?{reasoning_content}:{})})
     }else{
-      for(const b of blocks)if(b.type==='tool_result'){
-        messages.push({role:'tool',tool_call_id:b.tool_use_id,content:textOf(b.content)})
+      // Tool replies must immediately follow all calls. Chat accepts images on user turns.
+      const parts:any[]=[]
+      for(const b of blocks){
+        if(b.type==='tool_result'){
+          const images=Array.isArray(b.content)?b.content.filter((v:any)=>v.type==='image'):[]
+          const note=images.length?'Image for tool call '+b.tool_use_id+' follows.':''
+          messages.push({role:'tool',tool_call_id:b.tool_use_id,content:[textOf(b.content),note].filter(Boolean).join('\n')})
+          if(images.length)parts.push({type:'text',text:'Tool '+b.tool_use_id},...images)
+        }else if(b.type==='text'||b.type==='image')parts.push(b)
       }
-      if(content)messages.push({role:m.role,content})
+      if(parts.some(b=>b.type==='image')){
+        messages.push({role:'user',content:parts.map(b=>b.type==='image'?
+          {type:'image_url',image_url:{url:'data:'+b.source.media_type+';base64,'+b.source.data}}:{type:'text',text:b.text})})
+      }else if(content)messages.push({role:m.role,content})
     }
   }
   const tools=body.tools?.map((t:any)=>({type:'function',function:{name:t.name,description:t.description,parameters:t.input_schema}}))
-  return {messages,...(body.output_config?.effort?{reasoning_effort:body.output_config.effort}:{}),
+  return {messages,...(effort?{reasoning_effort:effort}:{}),
     max_tokens:outputLimit(body.max_tokens===undefined?maxTokens:body.max_tokens),...(tools?.length?{tools}:{})}
 }
 async function completion(response:Response,event?:Function){
@@ -108,7 +119,7 @@ export class OpenAICompat {
   async send(body:any,ctx:any={}){
     if(!this.#key)throw Error('Missing OPENAI_API_KEY or DEEPSEEK_API_KEY')
     const url=this.baseURL+(/\/chat\/completions$/.test(this.baseURL)?'':/\/v1$/.test(this.baseURL)?'/chat/completions':'/v1/chat/completions')
-    const opts=this.#options,request=chatRequest(body,opts.maxTokens)
+    const opts=this.#options,request=chatRequest(body,opts.maxTokens,opts.effort)
     let stream=opts.stream!==false,attempt=0
     for(;;){
       const model=ctx.model||this.model

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {changeSummary} from './diff.ts'
-import {canonical,inside,line,read,save,sha,type Message} from './shared.ts'
+import {canonical,inside,omitImage,line,read,save,sha,type Message} from './shared.ts'
 
 function rows(file:string){
   return read(file).split('\n').filter(Boolean).map(s=>JSON.parse(s))
@@ -50,7 +50,7 @@ export class Session {
   }
   record(r:any){
     if(!this.persistent)return
-    line(path.join(this.dir,'history.jsonl'),r)
+    save(path.join(this.dir,'history.jsonl'),JSON.stringify(r,omitImage)+'\n',true)
     line(path.join(this.root,'resume-head.jsonl'),{id:this.id,at:Date.now()})
   }
   append(...messages:Message[]){

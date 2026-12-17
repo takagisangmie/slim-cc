@@ -2,12 +2,12 @@
 
 [英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.351-slim.4`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.351-slim.5`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
 > 隶属 `slim-*` 洁净室精简编码代理家族
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.4` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.4` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.3` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.5` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.5` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.4` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
 ---
 
@@ -18,7 +18,7 @@
   - 配置优先级：CLI 参数（`--provider`、`--api-key`、`--base-url`、`--model`）→ 环境变量（`ANTHROPIC_*`、`OPENAI_*`、`DEEPSEEK_API_KEY`、`CLAUDE_PROVIDER`）→ 本地持久化凭据（`auth login [--global]` / `/login` / `/config`）。
   - 命令行输出、流式事件、日志与钩子均自动对活跃密钥动态脱敏。**彻底零遥测**：已移除全部遥测/OTLP 导出模块，不会向任何官方服务器上报数据。
 - **跨平台单文件开箱即用**
-  - 基于 Node 24 SEA 将全部 22 个 TypeScript 模块与 6 份提示词资源打入单个可执行文件，零 npm 运行时依赖，无需宿主机安装 Node.js、npm、Python 或 Git。
+  - 基于 Node 24 SEA 将全部 25 个 TypeScript 模块与 6 份提示词资源打入单个可执行文件，零 npm 运行时依赖，无需宿主机安装 Node.js、npm、Python 或 Git。
   - **Linux / macOS**：`Bash` 工具直接使用 `/bin/bash`（回退 `/bin/sh`）并通过进程组 `-pid` 回收子进程。`PowerShell` 工具需宿主机安装 `pwsh`。
   - **Windows**：`PowerShell` 工具按 `pwsh` → 系统自带 Windows PowerShell 5.1（UTF-8）→ `cmd.exe` 自动回退。`Bash` 工具需兼容的 Git Bash。
   - 无 Git 时工作树隔离自动回退为过滤后的目录副本（`dircopy`）。
@@ -33,7 +33,7 @@
 
 请在受信任的项目中使用。命令钩子和 MCP 服务器可以启动本地程序。支持的配置依次从 `~/.claude-code-clone/settings.json`、`~/.claude/settings.json`、`.clone/settings.json`、`.claude/settings.json`、`.claude/settings.local.json` 加载。显式配置和命令行参数优先，权限列表和钩子逐层合并。项目设置不能重定向模型密钥。项目服务器写入 `.mcp.json` 的 `mcpServers` 字段，旧版 `.clone/mcp.json` 仍可使用。
 
-启动时采集工作目录、操作系统、命令解释器，以及可用的 Git 分支与简要状态。加载全局及项目的 `CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md`、规则和 `~/.claude/projects/<项目标识>/memory/MEMORY.md`。项目标识将绝对路径中的非英文字母和数字替换为短横线。输入 `/memory` 可查看来源，启动新会话可刷新快照。首轮默认发送 13 个核心工具，其他工具由 `ToolSearch` 按需加载。
+启动时采集工作目录、操作系统、命令解释器，以及可用的 Git 分支与简要状态。加载全局及项目的 `CLAUDE.md`、`CLAUDE.local.md`、`.claude/CLAUDE.md`、规则和 `~/.claude/projects/<项目标识>/memory/MEMORY.md`。项目标识将绝对路径中的非英文字母和数字替换为短横线。输入 `/memory` 可查看来源，启动新会话可刷新快照。项目指令向上读取到最近的 Git 仓库根目录为止。非 Git 项目只读取当前目录和全局配置。会话启动时探测可用命令解释器，首轮默认发送 12 或 13 个核心工具。在 Windows 上可用 `CLAUDE_CODE_GIT_BASH_PATH` 指定可用的 Git Bash 程序。其他工具由 `ToolSearch` 按需加载。
 
 | 交互输入 | 功能 |
 |---|---|
@@ -48,7 +48,14 @@ Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选�
 
 `PreToolUse`、`PostToolUse` 和 `PostToolUseFailure` 支持正则匹配工具名。退出码 2 会阻断并反馈标准错误。钩子可在 JSON 的 `hookSpecificOutput` 中返回 `permissionDecision`（`allow`、`ask`、`deny`）、`permissionDecisionReason`、`updatedInput` 和 `additionalContext`，修改后的参数仍须通过结构校验和权限检查。
 
-## 2.1.351-slim.4 的输出上限与提示词缓存
+## 图片、网页与结构化输出
+
+- 使用 `@screenshot.png` 或让代理通过 `Read` 读取不超过 5 MiB 的 PNG、JPEG、GIF 或 WebP。客户端核对文件扩展名与文件签名后，通过当前模型协议发送图片。会话记录和进度日志省略图片数据，恢复会话后需要重新附加图片。
+- 使用 `ToolSearch` 启用 `WebFetch`。该工具遵循权限检查，仅访问公开的 HTTP 或 HTTPS 地址。连接前检查全部 DNS 结果，固定所选地址并拒绝重定向。可用 `allowedDomains` 和 `deniedDomains` 进一步限制域名。网页正文默认限时 15 秒，最多读取 512 KiB，返回 30,000 个字符。网页内容应作为不受信任的数据处理。
+- 使用 `--effort low|medium|high|max` 或 `CLAUDE_EFFORT` 指定推理强度，未设置时省略该字段。可运行 `slim-cc -p --effort high --json-schema result.json "总结测试结果"`，也可直接传入 JSON。首次校验失败会要求模型纠正一次，再次失败则以非零状态退出。JSON 输出含 `structured_output`。内置校验器支持对象、数组、基础类型、常用范围约束、正则、枚举、组合条件和本地引用，不支持的关键字会明确报错。
+- 交互终端为工具进度和差异着色，设置 `NO_COLOR` 即可关闭。管道与 JSON 输出自动禁用颜色。按 Ctrl+C 可中断当前请求或前台命令，空闲提示符下连按两次 Ctrl+C 或输入 `/exit` 退出。
+
+## 2.1.351-slim.5 的输出上限与提示词缓存
 
 两种协议每轮默认最多输出 **32,768 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
 
@@ -153,5 +160,5 @@ node --test tests/standalone.test.ts
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.4` 对应上游 `2.1.351`）。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.5` 对应上游 `2.1.351`）。
 - **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

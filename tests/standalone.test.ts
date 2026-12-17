@@ -48,7 +48,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.351-slim.4')
+  assert.equal(meta('--version'),'2.1.351-slim.5')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
 })
@@ -143,6 +143,10 @@ test('missing alternate shell returns an actionable diagnostic and the turn cont
   const o=await mock(t,message(use(win?'Bash':'PowerShell',{command:'echo hello'})),ok)
   const events:any[]=[]
   const r=await runBinary(bin,portable,environment(o),'bash',{},()=>true,e=>events.push(e))
+  const names=o.requests[0].body.tools.map(t=>t.name)
+  assert.ok(names.includes(shell))
+  assert.ok(!names.includes(win?'Bash':'PowerShell'))
+  assert.deepEqual(o.requests[0].body.tools,o.requests[1].body.tools)
   const result=events.find(e=>e.type==='tool_result').result
   assert.equal(result.is_error,true)
   assert.match(result.content,win?/Git Bash unavailable.*PowerShell/:/PowerShell unavailable.*Bash/)
@@ -280,4 +284,18 @@ test('bare executable REPL loads native files and rolls back starter instruction
   assert.equal(result.status,0,result.stderr)
   assert.match(result.stdout,/CLAUDE.md.*sample.*Created CLAUDE.md.*\+# Project guide.*"turns":1.*portable-shell/s)
   assert.equal(fs.existsSync(path.join(cwd,'CLAUDE.md')),false)
+})
+
+test('bare executable validates structured output and sends image tool results without logging base64',async t=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'image-'))
+  const data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6Ls0kAAAAASUVORK5CYII='
+  fs.writeFileSync(path.join(cwd,'image.png'),Buffer.from(data,'base64'))
+  const o=await mock(t,message(read('image.png')),message(say('{"ok":true}'))),events:any[]=[]
+  const result=await runBinary(bin,cwd,environment(o),'inspect',
+    {jsonSchema:{type:'object',required:['ok']},effort:'max'},()=>false,e=>events.push(e))
+  assert.deepEqual(result.structured_output,{ok:true})
+  assert.equal(o.requests[1].body.messages.at(-1).content[0].content[0].source.data,data)
+  assert.equal(o.requests[1].body.output_config.effort,'max')
+  assert.ok(!JSON.stringify(events).includes(data))
+  assert.doesNotMatch(JSON.stringify(events),/\x1b\[/)
 })

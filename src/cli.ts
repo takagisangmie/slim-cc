@@ -8,17 +8,20 @@ import {createProvider} from './providers/index.ts'
 import {Hooks} from './core/hooks.ts'
 import {settingsFor} from './core/config.ts'
 import {command,display,inlineFiles} from './core/repl.ts'
+import {interrupts} from './core/terminal.ts'
+import {loadSchema} from './core/schema.ts'
 import {Loop} from './core/loop.ts'
 import {modes} from './core/permissions.ts'
 import {redact,protectKey,safeJSON} from './core/guardrails.ts'
-import {readConfig,save,tokens,outputLimit} from './core/shared.ts'
+import {readConfig,save,tokens,outputLimit,effortLevel} from './core/shared.ts'
+import {streamImage} from './tools/files.ts'
 import {agents,worktree} from './tools/tasks.ts'
 
-const version='2.1.351-slim.4'
+const version='2.1.351-slim.5'
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai --api-key KEY --base-url URL --model NAME',
- 'skills | agents [--agents JSON] | --worktree, -w [name] --effort LEVEL',
+ 'skills | agents [--agents JSON] | --worktree, -w [name] --effort low|medium|high|max --json-schema JSON|PATH (-p)',
  'doctor | agents | mcp add <name> <command|url> [args...] | mcp list | mcp remove <name>',
  '--version --help -p --print --input-format text|stream-json --output-format text|json|stream-json',
  '--model NAME --mode, --permission-mode '+modes.join('|'),
@@ -58,6 +61,7 @@ function parse(argv:string[]){
     if(v===undefined)throw Error('Value required for '+arg)
     if(key==='apiKey')protectKey(v)
     if(key==='settings')settings=v.trim().startsWith('{')?JSON.parse(v):readConfig(v,false)
+    else if(key==='jsonSchema')opts.jsonSchema=loadSchema(v)
     else if(key==='maxTokens')opts.maxTokens=outputLimit(v)
     else if(key==='baseUrl')opts.baseURL=v
     else if(key==='agents')opts.agents=JSON.parse(v)
@@ -70,6 +74,8 @@ function parse(argv:string[]){
     else throw Error('Unknown option '+arg)
   }
   const o:any={inputFormat:'text',outputFormat:'text',...settingsFor(process.cwd(),settings),...opts}
+  if(o.jsonSchema!==undefined&&!o.print)throw Error('--json-schema requires -p')
+  o.effort=effortLevel(opts.effort??process.env.CLAUDE_EFFORT??o.effort)
   o.maxTokens=outputLimit(opts.maxTokens??process.env.CLAUDE_MAX_TOKENS??o.maxTokens)
   if(!['text','stream-json'].includes(o.inputFormat)||!['text','json','stream-json'].includes(o.outputFormat))throw Error('Invalid format')
   return {o,prompt:words.join(' ')}
@@ -131,23 +137,29 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
   const s=loop.session
   const ui=!o.print&&o.outputFormat==='text'&&o.inputFormat==='text'?display(loop):undefined
   if(ui)loop.o.emit=ui.emit
-  const interrupt=()=>loop.interrupt()
-  process.on('SIGINT',interrupt)
-  async function run(p:string,attachments?:any[]){
+  let busy:AbortController|undefined
+  const cancel=()=>{busy?.abort();loop.interrupt()}
+  let interrupt=cancel
+  const onInterrupt=()=>interrupt()
+  process.on('SIGINT',onInterrupt)
+  async function run(p:string,attachments?:any[],blocks:any[]=[]){
     const now=Date.now(),before=loop.turns
     let result='',is_error=false
     ui?.reset()
+    busy=new AbortController()
     try{
-      if(o.inputFormat==='text')p=await inlineFiles(loop,p)
-      result=await loop.turn(p,undefined,attachments)
+      const images=blocks.filter(b=>b?.type==='image'&&b.source?.type==='base64').map(streamImage)
+      if(o.inputFormat==='text')p=await inlineFiles(loop,p,images,attachments??=[])
+      result=await loop.turn(p,busy.signal,attachments,images)
     }catch(e:any){
-      result=e.message
+      result=busy?.signal.aborted?'Interrupted':e.message
       is_error=true
       if(o.print||e.message==='max_tokens_truncated')process.exitCode=1
-    }
-    const record={type:'result',subtype:is_error?'error':'success',is_error,result,session_id:s.id,num_turns:loop.turns-before,
+    }finally{busy=undefined}
+    const structured=!is_error&&o.jsonSchema!==undefined?{structured_output:JSON.parse(result)}:{}
+    const record={...structured,type:'result',subtype:is_error?'error':'success',is_error,result,session_id:s.id,num_turns:loop.turns-before,
       duration_ms:Date.now()-now,total_cost_usd:loop.billing.cost,usage:loop.billing}
-    if(o.outputFormat==='text'){if(is_error||!ui?.rendered())print(result)}
+    if(o.outputFormat==='text'){if('structured_output' in structured)console.log(safeJSON(structured.structured_output));else if(is_error||!ui?.rendered())print(result)}
     else print(record)
   }
   try{
@@ -179,7 +191,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
           const blocks=Array.isArray(value)?value:[]
           const p=Array.isArray(value)?blocks.filter(b=>typeof b?.text==='string').map(b=>b.text).join('\n'):value
           const attachments=frame.attachments??frame.message?.attachments??blocks.filter(b=>['file','image'].includes(b?.type))
-          queue=queue.then(()=>run(p,attachments))
+          queue=queue.then(()=>run(p,attachments,blocks))
         }
       }
       ended=true
@@ -193,20 +205,28 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
     }
     const rl=createInterface({input:process.stdin,output:process.stdout,historySize:0})
     const lines=process.stdin.isTTY?undefined:rl[Symbol.asyncIterator]()
+    const closing=new AbortController()
+    const keys=interrupts(cancel,()=>{closing.abort();rl.close()},()=>{
+      if(process.stdin.isTTY){console.log('\nPress Ctrl+C again to exit.');rl.prompt(true)}
+    })
+    interrupt=keys.press
     async function question(q:string){
-      if(!lines)return rl.question(q)
+      if(!lines)return rl.question(q,{signal:busy?.signal??closing.signal})
       const line=await lines.next()
       if(line.done)throw Error('End of input')
       return line.value
     }
-    rl.on('SIGINT',interrupt)
+    rl.on('SIGINT',onInterrupt)
+    rl.setPrompt('> ')
     loop.o.ask=(q:string)=>question(redact(q)+' ')
     loop.o.approve=async (name:string,input:any,reason:string)=>/^y(es)?$/i.test(await question(redact(name+' '+JSON.stringify(input)+' ('+reason+') [y/N] ')))
     try{
       if(prompt)await run(prompt)
       while(true){
         let entry
+        keys.prompt()
         try{entry=(await question('> ')).trim()}catch{break}
+        keys.busy()
         const [cmd,v]=entry.split(/\s+/)
         try{
           if(cmd==='/exit')break
@@ -249,6 +269,6 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
         }catch(e:any){print(e.message)}
       }
     }finally{rl.close()}
-  }finally{process.off('SIGINT',interrupt)}
+  }finally{process.off('SIGINT',onInterrupt)}
 }
 main(process.argv.slice(2)).catch(e=>{console.error(redact(e.message));process.exitCode=1})

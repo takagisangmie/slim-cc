@@ -10,16 +10,40 @@ function baseline(file:string,content:string,isPartialView=false){
   const timestamp=Math.floor(fs.statSync(file).mtimeMs)
   return {timestamp,mtimeMs:timestamp,content,contentHash:sha(content),isPartialView}
 }
+const imageTypes=new Map([['.png','png'],['.jpg','jpeg'],['.jpeg','jpeg'],['.gif','gif'],['.webp','webp']])
+const imageLimit=5*1024*1024
+function imageBlock(bytes:Buffer,format:string){
+  if(bytes.length>imageLimit)throw Error('Image exceeds 5 MiB limit')
+  const signature=bytes.subarray(0,12).toString('latin1')
+  const valid=format==='png'?signature.startsWith('\x89PNG\r\n\x1a\n'):
+    format==='jpeg'?signature.startsWith('\xff\xd8\xff'):
+    format==='gif'?/^GIF8[79]a/.test(signature):
+    signature.startsWith('RIFF')&&signature.slice(8)==='WEBP'
+  if(!valid)throw Error('Image signature does not match file extension')
+  return {type:'image',source:{type:'base64',media_type:'image/'+format,data:bytes.toString('base64')}}
+}
+export function streamImage(block:any){
+  const source=block.source
+  const format=source.media_type?.split('/')[1]
+  if(!['png','jpeg','gif','webp'].includes(format)||source.media_type!=='image/'+format||
+    typeof source.data!=='string'||source.data.length>4*Math.ceil(imageLimit/3))throw Error('Invalid image or exceeds 5 MiB')
+  const image=imageBlock(Buffer.from(source.data,'base64'),format)
+  if(image.source.data!==source.data)throw Error('Invalid base64 image')
+  return image
+}
 export async function fileTool(s:Session,name:string,i:any){
   const file=target(s.cwd,i)
   if(name==='Read'){
     const before=await fs.promises.stat(file)
     if(!before.isFile())throw Error('Expected a regular file')
+    const format=imageTypes.get(path.extname(file).toLowerCase())
+    if(format&&before.size>imageLimit)throw Error('Image exceeds 5 MiB limit')
     const bytes=await fs.promises.readFile(file)
-    if(bytes.includes(0)||!isUtf8(bytes))throw Error('Binary file detected. Read only supports UTF-8 text files.')
-    const content=bytes.toString('utf8')
     const after=await fs.promises.stat(file)
     if(after.mtimeMs!==before.mtimeMs||after.size!==before.size||after.ino!==before.ino)throw Error('stale_read')
+    if(format)return imageBlock(bytes,format)
+    if(bytes.includes(0)||!isUtf8(bytes))throw Error('Binary file detected. Read only supports UTF-8 text files.')
+    const content=bytes.toString('utf8')
     const lines=content.split(/\r?\n/)
     const start=positive(i.offset,1)-1
     const view=lines.slice(start,start+positive(i.limit,lines.length))

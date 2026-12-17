@@ -36,13 +36,28 @@ export function modelRequestSignal(timeout?:number,signal?:AbortSignal){
   const deadline=AbortSignal.timeout(ms<=0x7fffffff?ms:fallback)
   return signal?AbortSignal.any([deadline,signal]):deadline
 }
+export function effortLevel(value:any=process.env.CLAUDE_EFFORT){
+  if(value!==undefined&&!['low','medium','high','max'].includes(value))throw Error('Invalid --effort / CLAUDE_EFFORT (low, medium, high or max)')
+  return value
+}
 export function outputLimit(value:unknown=process.env.CLAUDE_MAX_TOKENS??32768){
   const n=typeof value==='string'&&/^\d+$/.test(value)?Number(value):value
   if(typeof n!=='number'||!Number.isSafeInteger(n)||n<=0)
     throw Error('Invalid --max-tokens / CLAUDE_MAX_TOKENS / maxTokens (expected a positive integer)')
   return n
 }
-export const tokens = (obj:any) => Math.ceil(Buffer.byteLength(JSON.stringify(obj))/4)
+export function omitImage(_field:string,v:any){
+  return v?.type==='image'&&v.source?.type==='base64'?{type:'text',text:'[Image omitted: '+v.source.media_type+']'}:v
+}
+export function tokens(obj:any){
+  let images=0
+  const raw=JSON.stringify(obj,(key,v)=>{
+    const safe=omitImage(key,v)
+    if(safe!==v)images++
+    return safe
+  })
+  return Math.ceil(Buffer.byteLength(raw)/4)+images*1600
+}
 export function canonical(p:string):string {
   p=path.resolve(p)
   try { return fs.realpathSync.native(p) }

@@ -58,11 +58,23 @@ export function killTree(child:any){
   if(child.exitCode!==null||child.signalCode)return
   spawnSync(path.join(system32,'taskkill.exe'),['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'})
 }
+export function detectShells(env=process.env){
+  const shells=new Map<string,ReturnType<typeof resolveShell>>()
+  for(const name of ['Bash','PowerShell']){
+    try{shells.set(name,resolveShell(name,env))}catch{/* Only advertise available interpreters. */}
+  }
+  return shells
+}
 export class Jobs {
+  shells:ReturnType<typeof detectShells>
+  constructor(shells=detectShells()){this.shells=shells}
   active=new Map<string,any>()
   completed=new Map<string,any>()
   run(name:string,input:any,s:any,signal?:AbortSignal){
-    const {kind,file:interpreter}=resolveShell(name)
+    signal?.throwIfAborted()
+    const resolved=this.shells.get(name)
+    if(!resolved)throw Error(name==='Bash'?'Git Bash unavailable. Use PowerShell or set CLAUDE_CODE_GIT_BASH_PATH.':'PowerShell unavailable. Use Bash or install pwsh.')
+    const {kind,file:interpreter}=resolved
     const id=randomUUID(),l=limits()
     // Windows PowerShell 5.1 otherwise writes the host's legacy code page
     // to the pipe. Both the preview and full output file use UTF-8.

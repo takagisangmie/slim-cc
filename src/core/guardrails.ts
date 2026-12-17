@@ -1,4 +1,4 @@
-import {template} from './shared.ts'
+import {template,omitImage} from './shared.ts'
 
 let level=''
 export const rules=template('guardrails.txt').split(/\r?\n/).flatMap(line=>{
@@ -34,6 +34,7 @@ export function redact(text:string){
 // Mask values before serialization so short or escaped keys cannot break JSON framing.
 export function safeJSON(value:any){
   return JSON.stringify(value,(field,v)=>{
+    v=omitImage(field,v)
     if(/^(?:api[_-]?key|password|token|secret|authorization)$/i.test(field))return '[REDACTED]'
     return typeof v==='string'?redact(v):v
   })

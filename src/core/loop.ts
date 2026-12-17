@@ -1,5 +1,6 @@
 import os from 'node:os'
 import {settingsFor} from './config.ts'
+import {schemaError} from './schema.ts'
 import {Session} from './session.ts'
 import {createProvider} from '../providers/index.ts'
 import {discoverAgents,discoverSkills,loadSkill,extraDirectories} from './skills.ts'
@@ -11,7 +12,7 @@ import {assemble,reminder,snapshot} from './prompt-assembler.ts'
 import {Hooks} from './hooks.ts'
 import {permission,readOnly,modes} from './permissions.ts'
 import {redact} from './guardrails.ts'
-import {positive,outputLimit,labels,template,tokens,type Message} from './shared.ts'
+import {positive,effortLevel,outputLimit,labels,template,tokens,type Message} from './shared.ts'
 
 export function subagentLimit(env=process.env,memory=os.totalmem()){
   return positive(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS,memory<=4*1024**3?32:64)
@@ -64,7 +65,8 @@ export class Loop {
     this.o.snapshot=snapshot(s,this.o)
     this.o.skills=discoverSkills(s.cwd,extra)
     this.o.agentDefinitions=opts.agentDefinitions||discoverAgents(s.cwd,opts.agents,extra)
-    this.o.effort??=process.env.CLAUDE_EFFORT
+    this.o.effort=effortLevel(opts.effort)
+    this.o.shells=parent?.tools.jobs.shells
     this.tools=new Tools(s,this.o,(event:any)=>{
       this.emit(event.type,event)
       if(event.type==='mcp_notification'){
@@ -103,7 +105,7 @@ export class Loop {
   async request(body:any,ctx:any){
     this.check()
     if(this.o.agentModel)ctx.model??=this.o.agentModel
-    if(this.o.effort)body.output_config={effort:this.o.effort}
+    if(this.o.effort)body.output_config={...body.output_config,effort:this.o.effort}
     const response=await this.provider.send(body,ctx)
     const u=response.usage||{},b=this.billing
     b.input+=u.input_tokens||0;b.output+=u.output_tokens||0
@@ -159,6 +161,7 @@ export class Loop {
     ctx.event=(event:any)=>this.emit('stream_event',{event})
     mark('retry_setup')
     const body={...headers,system:prompt.system,messages,tools:pool.map(({isDeferred,...t})=>t)}
+    if(o.jsonSchema!==undefined)body.system.push(text('Return only valid JSON in your final answer, without Markdown. Follow this JSON Schema: '+JSON.stringify(o.jsonSchema)))
     mark('sent_build')
     this.diagnostics.push(d)
     mark('record_attempt')
@@ -181,13 +184,13 @@ export class Loop {
     }
     return this.runAgent(i,type,def,this.controller?.signal)
   }
-  async skill(name:string,args?:string){
+  async skill(name:string,args?:string,final=false,images:any[]=[]){
     const content=loadSkill(this.o.skills,name,args)
     const skill=this.o.skills.get(name)
     if(skill.context!=='fork')return content
     if((this.o.depth||0)>=3)throw Error('Skill depth limit reached')
     const def={model:skill.model,effort:skill.effort,tools:skill['allowed-tools']}
-    const child=await this.runAgent({prompt:content},'skill:'+name,def,this.controller?.signal)
+    const child=await this.runAgent({prompt:content,jsonSchema:final?this.o.jsonSchema:undefined,images},'skill:'+name,def,this.controller?.signal)
     return child.result
   }
   async runAgent(i:any,type:string,def:any={},signal?:AbortSignal){
@@ -205,13 +208,13 @@ export class Loop {
       }
       child=new Loop({...o,cwd:workspace?.path||this.session.cwd,depth:(o.depth||0)+1,agentName:i.name||type,addDir:isolated?[]:o.addDir,
         permissions:o.permissions?{...o.permissions,additionalDirectories:[]}:undefined,
-        noSessionPersistence:type.startsWith('skill:')||o.noSessionPersistence,attachments:undefined,
+        jsonSchema:type.startsWith('skill:')?i.jsonSchema:undefined,noSessionPersistence:type.startsWith('skill:')||o.noSessionPersistence,attachments:undefined,
         resume:undefined,continue:false,forkSession:false,readonly:o.readonly||['Explore','Plan'].includes(type),
         appendSystemPrompt:[o.appendSystemPrompt,labels.delegate,def.prompt].filter(Boolean).join('\n'),
         agentModel,agentTools,effort:def.effort??o.effort,autoCompactWindow:def.autoCompactWindow??o.autoCompactWindow,
         provider:this.provider,billing:this.billing},this)
       if(type==='fork')child.session.reset(structuredClone(this.session.messages))
-      const result=await child.turn(i.prompt,signal)
+      const result=await child.turn(i.prompt,signal,undefined,type.startsWith('skill:')?i.images:undefined)
       return {result,agent:child.o.agentName,worktree:workspace?.path,isolationBackend:workspace?.backend,kept:workspace?keep:undefined}
     }finally{
       try{await child?.close()}
@@ -229,14 +232,16 @@ export class Loop {
     const name=b.name,schema=this.tools.pool().find(t=>t.name===name)
     let input=b.input
     const data=()=>({tool_name:name,tool_input:input,tool_use_id:b.id})
-    const finish=(content:string,error=false)=>{
-      const result={type:'tool_result',tool_use_id:b.id,content:redact(content),is_error:error}
-      this.emit('tool_result',{name,result})
+    const finish=(content:string|any[],error=false)=>{
+      const result={type:'tool_result',tool_use_id:b.id,content:typeof content==='string'?redact(content):content,is_error:error}
+      this.emit('tool_result',{name,result:Array.isArray(content)?{...result,content:'[Image omitted]'}:result})
       return result
     }
     try{
       this.check()
       if(b.truncated)return finish('Tool arguments were truncated by max_tokens. Retry only the unfinished work, writing 1–2 files at a time with shorter content.',true)
+      if(!schema&&['Bash','PowerShell'].includes(name)&&!this.tools.jobs.shells.has(name))
+        throw Error(name==='Bash'?'Git Bash unavailable. Use PowerShell or set CLAUDE_CODE_GIT_BASH_PATH.':'PowerShell unavailable. Use Bash or install pwsh.')
       if(!schema)throw Error('Unknown or deferred tool. Use ToolSearch first.')
       validate(schema,input)
       const pre=await this.hook('PreToolUse',data())
@@ -259,10 +264,11 @@ export class Loop {
       this.check()
       this.emit('tool_use',{name,input,id:b.id})
       const output=await this.tools.run(name,input,{signal:this.controller?.signal,delegate:(i:any)=>this.delegate(i),skill:(i:any)=>this.skill(i.skill,i.args)})
+      this.check()
       const failed=output?.status!=='stopped'&&(output?.code!=null&&output.code!==0||!!output?.timedOut)
       if(failed)throw Error(JSON.stringify(output))
       await this.hook('PostToolUse',{...data(),tool_response:output})
-      return finish(JSON.stringify(output))
+      return finish(name==='Read'&&output?.type==='image'?[output]:JSON.stringify(output))
     }catch(e:any){
       if(noReplay(e)||e.message==='max_budget_usd'||e.name==='AbortError')throw e
       try{await this.hook('PostToolUseFailure',{...data(),error:redact(e.message)})}
@@ -287,7 +293,7 @@ export class Loop {
     this.pending=undefined
     if(p&&now-p.at<=requeueWindow)return p.prompt
   }
-  async turn(prompt:string,signal?:AbortSignal,attachments:any[]=this.o.attachments??[]){
+  async turn(prompt:string,signal?:AbortSignal,attachments:any[]=this.o.attachments??[],images:any[]=[]){
     if(signal?.aborted)signal.throwIfAborted()
     await this.start()
     signal?.throwIfAborted()
@@ -298,13 +304,13 @@ export class Loop {
     const controller=this.controller=new AbortController()
     const abort=()=>controller.abort()
     signal?.addEventListener('abort',abort,{once:true})
-    let fresh=true,continuations=0
+    let fresh=true,continuations=0,corrected=false
     try{
       await this.hook('UserPromptSubmit',{prompt,attachments:attachmentMetadata(attachments)})
       s.beginTurn()
-      s.append({role:'user',content:[text(prompt)]})
+      s.append({role:'user',content:images.length&&!prompt.trim()?images:[text(prompt),...images]})
       if(matched?.context==='fork'){
-        const result=await this.skill(slash![1],slash![2])
+        const result=await this.skill(slash![1],slash![2],true,images)
         s.append({role:'assistant',content:[text(result)]})
         await this.hook('Stop',{last_assistant_message:result})
         return result
@@ -335,6 +341,16 @@ export class Loop {
             s.append({role:'user',content:[text('Continue from the max_tokens cutoff. Call tools directly, write 1–2 files at a time, and do not repeat completed work.')]})
             continue
           }
+          if(o.jsonSchema!==undefined){
+            const error=schemaError(o.jsonSchema,prose(msg))
+            if(error){
+              if(corrected)throw Error('json_schema_validation_failed: '+error)
+              corrected=true
+              fresh=false
+              s.append({role:'user',content:[text('Correct the final JSON only. Validation failed: '+error+'. Do not repeat completed work.')]})
+              continue
+            }
+          }
           await this.hook('Stop',{last_assistant_message:prose(msg)})
           if(o.autoMemory)s.remember(redact(prose(msg).split('\n')[0].slice(0,200)))
           return prose(msg)
@@ -347,7 +363,7 @@ export class Loop {
     }catch(e){
       if(controller.signal.aborted&&fresh){
         this.pending={prompt,at:Date.now()}
-        if(s.messages.at(-1)?.content[0]?.text===prompt)s.reset(s.messages.slice(0,-1))
+        if(s.active&&!s.checkpoints.at(-1)?.files.length)s.rewind(o.roots)
       }
       throw e
     }finally{s.active=false;signal?.removeEventListener('abort',abort);this.controller=undefined}

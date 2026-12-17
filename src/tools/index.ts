@@ -1,6 +1,7 @@
 import {template,type Schema} from '../core/shared.ts'
 import {MCP} from '../core/mcp.ts'
 import {fileTool,search} from './files.ts'
+import {webFetch} from './web.ts'
 import {Jobs} from './shell.ts'
 import {TaskGraph} from './tasks.ts'
 
@@ -31,7 +32,7 @@ export function validate(schema:Schema,i:any){
 export class Tools {
   all=[...schemas]
   clients=new Map<string,MCP>()
-  jobs=new Jobs()
+  jobs:Jobs
   graph=new TaskGraph()
   s:any
   o:any
@@ -39,6 +40,8 @@ export class Tools {
   constructor(session:any,opts:any,onMCP?:(event:any)=>void){
     this.onMCP=onMCP
     this.s=session;this.o=opts
+    this.jobs=new Jobs(opts.shells)
+    this.all=this.all.filter(t=>!['Bash','PowerShell'].includes(t.name)||this.jobs.shells.has(t.name))
     if(opts.agentTools)this.all=this.all.filter(t=>opts.agentTools.includes(t.name))
   }
   async connect(){
@@ -92,12 +95,7 @@ export class Tools {
       case 'TaskGet':if(this.jobs.completed.has(i.taskId))return this.jobs.completed.get(i.taskId)
         if(this.jobs.active.has(i.taskId))return {status:'running'}
         break
-      case 'WebFetch':{
-        const u=new URL(i.url)
-        if(u.protocol!=='https:'||u.username||u.password||!o.allowedDomains?.includes(u.hostname)||o.deniedDomains?.includes(u.hostname))throw Error('Domain policy denied')
-        const res=await fetch(u,{redirect:'error',signal:AbortSignal.timeout(30000)})
-        return {status:res.status,text:(await res.text()).slice(0,100000)}
-      }
+      case 'WebFetch':return webFetch(i,o,ctx.signal)
       case 'Agent':return ctx.delegate(i)
       case 'SendMessage':{
         const box=o.mail.get(i.to)||[]

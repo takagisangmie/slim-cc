@@ -5,17 +5,24 @@ import path from 'node:path'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {createServer} from 'node:http'
+import http from 'node:http'
+import dns from 'node:dns/promises'
+import {Readable} from 'node:stream'
+import {EventEmitter} from 'node:events'
+import {webFetch,publicAddress,readableHTML} from '../src/tools/web.ts'
+import {palette,interrupts} from '../src/core/terminal.ts'
+import {loadSchema,schemaError} from '../src/core/schema.ts'
 import {mock,message,use,say,error,frames} from './mock-llm.ts'
 import {Anthropic} from '../src/providers/anthropic.ts'
 import {Compactor,threshold,micro,reserve} from '../src/core/compaction.ts'
 import {Loop,requeueWindow,subagentLimit} from '../src/core/loop.ts'
 import {Session} from '../src/core/session.ts'
-import {assemble,breakpoint} from '../src/core/prompt-assembler.ts'
+import {assemble,breakpoint,instructions} from '../src/core/prompt-assembler.ts'
 import {permission,modes} from '../src/core/permissions.ts'
 import {classify,analyzeShell,rules,redact,protectKey,streamBoundary} from '../src/core/guardrails.ts'
 import {MCP,mcpLimit} from '../src/core/mcp.ts'
 import {fileTool,search} from '../src/tools/files.ts'
-import {Jobs,limits,resolveShell} from '../src/tools/shell.ts'
+import {Jobs,limits,resolveShell,detectShells} from '../src/tools/shell.ts'
 import {OpenAICompat} from '../src/providers/openai.ts'
 import {resolveAuth} from '../src/core/auth.ts'
 import {Hooks} from '../src/core/hooks.ts'
@@ -130,6 +137,7 @@ test('ToolSearch changes pool, rebuilds system and survives compact and resume',
 test('hierarchy, AGENTS fallback, rules, memory, breakpoint and reminders',t=>{
   const dir=tmp(t),cwd=path.join(dir,'project'),globalDir=path.join(dir,'global')
   for(const [p,v] of [['global/CLAUDE.md','firstGlobal'],['AGENTS.md','parentRule'],['project/CLAUDE.local.md','localRule'],['project/.claude/rules/x.md','childRule']])save(path.join(dir,p),v)
+  fs.mkdirSync(path.join(dir,'.git'))
   const s=new Session({cwd})
   s.remember('memo')
   const a=assemble(s,{globalDir,moveContext:true,mode:'plan'},[],['job1'])
@@ -210,9 +218,9 @@ test('timeout and output defaults, hard timeout and output caps',()=>{
   assert.deepEqual(limits({BASH_DEFAULT_TIMEOUT_MS:'710000',BASH_MAX_OUTPUT_LENGTH:'999999'}),{timeout:600000,max:600000,length:150000})
   assert.equal(limits({BASH_MAX_TIMEOUT_MS:800000}).max,600000)
 })
-test('real Bash output spills in full and Read can page it',async t=>{
+test('native shell output spills in full and Read can page it',async t=>{
   const l=loop(t,{mode:'bypassPermissions'})
-  const r=await l.tool(use('Bash',{command:'node -e "console.log(String.fromCharCode(65).repeat(40000))"'}))
+  const r=await l.tool(use(win?'PowerShell':'Bash',{command:'node -e "console.log(String.fromCharCode(65).repeat(40000))"'}))
   const out=JSON.parse(r.content)
   assert.equal(out.output.length,30000)
   assert.ok(fs.statSync(out.persistedOutputPath).size>=40000)
@@ -225,7 +233,7 @@ test(win?'PowerShell, process tree stop and timeout':'Unix shell, detached proce
   if(win){
     const ps:any=await jobs.run('PowerShell',{command:'Write-Output hello'},s)
     assert.match(ps.output,/hello/)
-    const bg:any=await jobs.run('Bash',{command:'sleep 30',run_in_background:true},s)
+    const bg:any=await jobs.run('PowerShell',{command:'Start-Sleep 30',run_in_background:true},s)
     await jobs.stop(bg.task_id)
   }else{
     assert.equal(resolveShell('Bash',{PATH:''}).file,available('/bin/bash')?'/bin/bash':'/bin/sh')
@@ -241,7 +249,7 @@ test(win?'PowerShell, process tree stop and timeout':'Unix shell, detached proce
   }
   assert.equal(jobs.active.size,0)
   const started=Date.now()
-  const slow:any=await jobs.run('Bash',{command:win?'sleep 10':'sleep 20 & wait',timeout:120},s)
+  const slow:any=await jobs.run(win?'PowerShell':'Bash',{command:win?'Start-Sleep 10':'sleep 20 & wait',timeout:120},s)
   if(!win)assert.ok(Date.now()-started<5000)
   assert.ok(slow.timedOut)
 })
@@ -407,7 +415,7 @@ test('worktree Agent isolation, subagent hooks and parent mailbox',async t=>{
   assert.equal(l.o.mail.get('worker')[0].message,'hello')
 })
 test('WebFetch denies unlisted domains before any network request',async t=>{
-  const l=loop(t,{mode:'bypassPermissions'})
+  const l=loop(t,{mode:'bypassPermissions',allowedDomains:['public.example']})
   assert.match((await l.tool(use('WebFetch',{url:'https://example.invalid/'}))).content,/deferred/)
   await l.tool(use('ToolSearch',{query:'select:WebFetch'}))
   assert.match((await l.tool(use('WebFetch',{url:'https://example.invalid/'}))).content,/Domain policy denied/)
@@ -1427,4 +1435,279 @@ test('partial background shell output is available before stop and completed log
   assert.equal(r.status,'completed')
   assert.equal(r.output.length,30000)
   assert.ok(fs.statSync(r.persistedOutputPath).size>=31000)
+})
+
+test('shell inventory hides missing tools and remains stable when environment changes',async t=>{
+  const primary=win?'PowerShell':'Bash',alternate=win?'Bash':'PowerShell'
+  const bare=detectShells({PATH:''})
+  assert.ok(bare.has(primary))
+  assert.ok(!bare.has(alternate))
+  const l=loop(t)
+  const names=()=>l.tools.pool().map(t=>t.name)
+  assert.ok(names().includes(primary))
+  assert.equal(names().includes(alternate),l.tools.jobs.shells.has(alternate))
+  const before=names(),original=process.env.PATH
+  try{
+    process.env.PATH=''
+    assert.deepEqual(names(),before)
+    const bash=l.tools.jobs.shells.get('Bash')
+    if(win&&bash)assert.ok(detectShells({PATH:'',CLAUDE_CODE_GIT_BASH_PATH:bash.file}).has('Bash'))
+  }finally{process.env.PATH=original}
+})
+test('instruction traversal stops at the nearest repository and otherwise uses only cwd and global',t=>{
+  const dir=tmp(t),repo=path.join(dir,'nested'),cwd=path.join(repo,'project'),globalDir=path.join(dir,'global')
+  save(path.join(dir,'CLAUDE.md'),'unrelated')
+  save(path.join(repo,'CLAUDE.md'),'repository guide')
+  save(path.join(cwd,'CLAUDE.md'),'local guide')
+  save(path.join(globalDir,'CLAUDE.md'),'global guide')
+  const stat=fs.lstatSync
+  // Test directories themselves can be inside the checkout used by CI.
+  t.mock.method(fs,'lstatSync',(file:string,opts:any)=>path.basename(file)==='.git'&&!file.startsWith(repo)?undefined:stat(file,opts))
+  const plain=instructions(cwd,globalDir)
+  assert.match(plain,/global guide.*local guide/s)
+  assert.doesNotMatch(plain,/repository guide|unrelated/)
+  save(path.join(repo,'.git'),'gitdir: linked')
+  const nested=instructions(cwd,globalDir)
+  assert.match(nested,/global guide.*repository guide.*local guide/s)
+  assert.doesNotMatch(nested,/unrelated/)
+})
+
+const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6Ls0kAAAAASUVORK5CYII='
+const jpeg=Buffer.from([255,216,255,224,0,16,74,70,73,70,0,1,255,217]).toString('base64')
+test('image Read validates signatures, size and extensions for PNG, JPEG, GIF and WebP',async t=>{
+  const s=new Session({cwd:tmp(t)})
+  for(const [file_path,media_type,data] of [['a.PNG','image/png',png],['a.jpg','image/jpeg',jpeg],['a.jpeg','image/jpeg',jpeg],
+    ['a.gif','image/gif',Buffer.from('GIF89a').toString('base64')],['a.webp','image/webp',Buffer.from('RIFF1234WEBP').toString('base64')]]){
+    fs.writeFileSync(path.join(s.cwd,file_path),Buffer.from(data,'base64'))
+    assert.deepEqual(await fileTool(s,'Read',{file_path}),{type:'image',source:{type:'base64',media_type,data}})
+  }
+  fs.writeFileSync(path.join(s.cwd,'bad.png'),Buffer.from(jpeg,'base64'))
+  await assert.rejects(fileTool(s,'Read',{file_path:'bad.png'}),/signature/)
+  fs.truncateSync(path.join(s.cwd,'bad.png'),5*1024*1024+1)
+  await assert.rejects(fileTool(s,'Read',{file_path:'bad.png'}),/5 MiB/)
+  assert.equal(s.readFileState.size,0)
+})
+test('image Read tool results and @images reach Anthropic without leaking to stdout or history',async t=>{
+  const cwd=tmp(t)
+  fs.writeFileSync(path.join(cwd,'photo.jpg'),Buffer.from(jpeg,'base64'))
+  fs.writeFileSync(path.join(cwd,'screen.png'),Buffer.from(png,'base64'))
+  const o=await mock(t,message(use('Read',{file_path:'photo.jpg'})),ok)
+  const out=await cli(cwd,o,['-p','inspect @screen.png','--output-format','stream-json'])
+  const [a,b]=o.requests.map(r=>r.body)
+  assert.equal(a.messages[0].content[1].source.data,png)
+  assert.equal(a.messages[0].content[1].cache_control.type,'ephemeral')
+  assert.equal(b.messages.at(-1).content[0].type,'tool_result')
+  assert.deepEqual(b.messages.at(-1).content[0].content,[{type:'image',source:{type:'base64',media_type:'image/jpeg',data:jpeg}}])
+  assert.equal(JSON.stringify(b).match(/"cache_control"/g)?.length,3)
+  const id=JSON.parse(out.split('\n').at(-1)!).session_id
+  const history=fs.readFileSync(path.join(cwd,'.clone',id,'history.jsonl'),'utf8')
+  for(const raw of [png,jpeg])assert.ok(!out.includes(raw)&&!history.includes(raw))
+})
+test('OpenAI Chat serializes inline and tool images as user image_url after matched tool replies',async t=>{
+  const cwd=tmp(t)
+  fs.writeFileSync(path.join(cwd,'photo.jpg'),Buffer.from(jpeg,'base64'))
+  fs.writeFileSync(path.join(cwd,'screen.png'),Buffer.from(png,'base64'))
+  const call={id:'photo',type:'function',function:{name:'Read',arguments:'{"file_path":"photo.jpg"}'}}
+  const o=await mock(t,{json:{choices:[{message:{tool_calls:[call]},finish_reason:'tool_calls'}]}},chatJSON('image verified'))
+  const out=await cli(cwd,o,['--provider','openai','--base-url',o.baseURL,'--api-key',o.apiKey],'inspect @screen.png\n/exit\n')
+  assert.match(out,/image verified/)
+  assert.ok(!out.includes(png)&&!out.includes(jpeg))
+  const [a,b]=o.requests.map(r=>r.body.messages)
+  assert.equal(a.at(-1).content[1].image_url.url,'data:image/png;base64,'+png)
+  assert.equal(b.at(-2).role,'tool')
+  assert.equal(b.at(-2).tool_call_id,'photo')
+  assert.equal(b.at(-1).role,'user')
+  assert.equal(b.at(-1).content.at(-1).image_url.url,'data:image/jpeg;base64,'+jpeg)
+})
+
+test('WebFetch rejects private, mapped, metadata and mixed DNS replies before connecting',async t=>{
+  for(const host of ['127.2.1.1','10.0.0.1','172.31.9.3','192.168.1.1','169.254.169.254','100.100.100.200','0.0.0.0',
+    '::1','::ffff:127.0.0.1','fc00::2','fd00::1','fe80::1','64:ff9b::7f00:1'])assert.equal(publicAddress(host),false,host)
+  assert.equal(publicAddress('2606:4700:4700::1111'),true)
+  const request=t.mock.method(http,'request',()=>{throw Error('unexpected connection')})
+  const lookup=t.mock.method(dns,'lookup',async()=>[{family:4,address:'8.8.8.8'},{family:4,address:'10.2.3.4'}])
+  for(const url of ['file:///etc/hosts','http://localhost.','http://user:pass@public.example','http://127.1','http://[::1]/',
+    'http://0x7f000001/','http://[::ffff:192.168.0.1]/','http://metadata.google.internal','http://public.example/'])
+    await assert.rejects(webFetch({url}),/Domain policy denied/)
+  assert.equal(lookup.mock.callCount(),1)
+  assert.equal(request.mock.callCount(),0)
+})
+test('WebFetch pins DNS, requires permission, extracts text and enforces byte, char and redirect limits',async t=>{
+  const html='<style>hidden</style><p>Hello &amp; &#x4e16;&#30028;</p><script>bad()</script><p>More</p>'
+  assert.equal(readableHTML(html),'Hello & 世界\nMore')
+  const url='http://public.example/demo'
+  const lookup=t.mock.method(dns,'lookup',async()=>[{family:4,address:'8.8.8.8'}])
+  let status=200
+  t.mock.method(http,'request',(_url:any,opts:any,callback:Function)=>{
+    opts.lookup('public.example',{},(_e:any,address:string)=>assert.equal(address,'8.8.8.8'))
+    const response=Object.assign(Readable.from([Buffer.from(html)]),{statusCode:status,headers:{'content-type':'text/html'}})
+    return Object.assign(new EventEmitter(),{end:()=>callback(response)})
+  })
+  const l=loop(t)
+  assert.ok(!l.tools.pool().some(t=>t.name==='WebFetch'))
+  await l.tool(use('ToolSearch',{query:'select:WebFetch'}))
+  assert.ok((await l.tool(use('WebFetch',{url}))).is_error)
+  assert.equal(lookup.mock.callCount(),0)
+  l.o.approve=()=>true
+  const r=JSON.parse((await l.tool(use('WebFetch',{url,max_chars:5}))).content)
+  assert.equal(r.text,'Hello')
+  assert.equal(r.truncated,true)
+  assert.equal((await webFetch({url,max_bytes:21})).truncated,true)
+  status=302
+  await assert.rejects(webFetch({url}),/redirects/)
+  assert.equal(lookup.mock.callCount(),3)
+})
+test('WebFetch timeout covers DNS and honors caller cancellation',async t=>{
+  t.mock.method(dns,'lookup',()=>new Promise(()=>{}))
+  const url='https://public.example'
+  const keep=setTimeout(()=>{},1000)
+  try{
+    await assert.rejects(webFetch({url,timeout:15}),{name:'TimeoutError'})
+    await assert.rejects(webFetch({url},{},AbortSignal.abort()),{name:'AbortError'})
+  }finally{clearTimeout(keep)}
+})
+
+test('effort flags and environment propagate only when specified for both protocols',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok,ok,ok,chatJSON('a'),chatJSON('b'))
+  const env={CLAUDE_EFFORT:'low'}
+  await cli(cwd,o,['-p','default'])
+  await cli(cwd,{...o,env},['-p','env'])
+  await cli(cwd,{...o,env},['-p','flag','--effort','max'])
+  const open=['-p','test','--provider','openai','--base-url',o.baseURL,'--api-key',o.apiKey]
+  await cli(cwd,o,open)
+  await cli(cwd,{...o,env},open)
+  const [a,b,c,d,e]=o.requests.map(r=>r.body)
+  assert.ok(!('output_config' in a))
+  assert.deepEqual(b.output_config,{effort:'low'})
+  assert.deepEqual(c.output_config,{effort:'max'})
+  assert.ok(!('reasoning_effort' in d))
+  assert.equal(e.reasoning_effort,'low')
+  await assert.rejects(cli(cwd,o,['--effort','unknown','-p','error']),/Invalid --effort/)
+  assert.equal(o.requests.length,5)
+})
+test('JSON Schema CLI validates final replies after tools and permits exactly one correction',async t=>{
+  const cwd=tmp(t)
+  const schema=JSON.stringify({type:'object',required:['value'],additionalProperties:false,properties:{value:{type:'integer',minimum:2}}})
+  const file=path.join(cwd,'result.json')
+  save(file,schema)
+  const valid=message(say('{"value":2}'))
+  const o=await mock(t,message(use('Glob',{pattern:'*'})),message(say('{"value":"two"}')),valid,valid,
+    message(say('not JSON')),message(say('{"value":2,"other":1}')),valid)
+  const args=['-p','calculate','--json-schema']
+  const out=JSON.parse(await cli(cwd,o,[...args,schema,'--output-format','json']))
+  assert.deepEqual(out.structured_output,{value:2})
+  assert.equal(out.num_turns,3)
+  assert.equal(o.requests[0].body.system.at(-1).text.includes(schema),true)
+  assert.deepEqual(o.requests[0].body.system,o.requests[2].body.system)
+  assert.match(o.requests[2].body.messages.at(-1).content[0].text,/Correct.*integer/)
+  assert.equal(await cli(cwd,o,[...args,file]),'{"value":2}')
+  const bad=JSON.parse(await cli(cwd,o,[...args,file,'--output-format','json'],'',1))
+  assert.equal(bad.is_error,true)
+  assert.match(bad.result,/json_schema_validation_failed/)
+  assert.equal(bad.num_turns,2)
+  assert.equal(o.requests.length,6)
+  await assert.rejects(cli(cwd,o,['--json-schema',schema]),/requires -p/)
+})
+test('JSON Schema validates references, nested arrays, alternatives and rejects unsupported assertions',()=>{
+  const s=loadSchema(JSON.stringify({$defs:{tag:{type:'string',pattern:'^[A-Z]+$',minLength:2}},type:'array',
+    minItems:1,uniqueItems:true,items:{oneOf:[{$ref:'#/$defs/tag'},{enum:[1,2]}]}}))
+  assert.equal(schemaError(s,'["AB",1,2]'),undefined)
+  for(const raw of ['[]','[1,1]','["lower"]','["X"]','[3]','{}'])assert.ok(schemaError(s,raw),raw)
+  assert.throws(()=>loadSchema('{"unknownAssertion":1}'),/Unsupported/)
+  assert.throws(()=>loadSchema('{"type":"invalid"}'),/Invalid/)
+})
+test('ANSI rendering is limited to text TTY and honors NO_COLOR even when empty',()=>{
+  const d='@@ hunk @@\n+green\n-red\n context'
+  const on=palette('text',true,{})
+  assert.match(on.diff(d),/\x1b\[36m@@.*\x1b\[32m\+green.*\x1b\[31m-red/s)
+  assert.match(on.summary('+2/-1'),/\x1b\[32m\+2.*\x1b\[31m-1/)
+  for(const p of [palette('text',false,{}),palette('text',true,{NO_COLOR:''}),palette('json',true,{}),palette('stream-json',true,{})]){
+    assert.equal(p.diff(d),d)
+    assert.equal(p.summary('+2/-1'),'+2/-1')
+    assert.equal(p.progress('Read(a)'),'● Read(a)')
+  }
+})
+test('Ctrl+C resets the idle exit shortcut and aborts a foreground shell without blocking the next turn',async t=>{
+  const o=await mock(t,ok)
+  const l=loop(t,{...o,mode:'bypassPermissions'})
+  let exits=0,hints=0
+  const keys=interrupts(()=>l.interrupt(),()=>exits++,()=>hints++)
+  keys.prompt();keys.press();keys.busy()
+  l.controller=new AbortController()
+  const running=l.tool(use(win?'PowerShell':'Bash',{command:win?'Start-Sleep 30':'sleep 30'}))
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(l.tools.jobs.active.size,1)
+  keys.press()
+  await assert.rejects(running,{name:'AbortError'})
+  assert.equal(l.tools.jobs.active.size,0)
+  l.controller=undefined
+  assert.equal(await l.turn('still here'),'done')
+  keys.prompt();keys.press()
+  assert.equal(exits,0)
+  assert.equal(hints,2)
+  keys.press()
+  assert.equal(exits,1)
+})
+test('Ctrl+C during an in-flight CLI request returns to the REPL for a clean next turn',async t=>{
+  const cwd=tmp(t),started=Promise.withResolvers<void>(),interrupted=Promise.withResolvers<void>()
+  const release=Promise.withResolvers<void>()
+  const o=await mock(t,async()=>{started.resolve();await release.promise;return ok},message(say('second succeeded')))
+  // Deliver the same process event through IPC on Windows, where ChildProcess.kill would terminate the process.
+  const preload="process.on('message',()=>process.emit('SIGINT'));process.channel.unref()"
+  const proc=spawn(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(preload),path.join(root,'src/cli.ts')],{
+    cwd,stdio:['pipe','pipe','pipe','ipc'],windowsHide:true,env:{...childEnv(),HOME:cwd,USERPROFILE:cwd,
+      ANTHROPIC_BASE_URL:o.baseURL,ANTHROPIC_API_KEY:o.apiKey}})
+  const closed=once(proc,'close')
+  const guard=AbortSignal.timeout(10000)
+  const timeout=once(guard,'abort').then(()=>{throw Error('REPL interrupt timeout')})
+  let out='',err=''
+  proc.stdout.on('data',chunk=>{out+=chunk;if(out.includes('Interrupted'))interrupted.resolve()})
+  proc.stderr.on('data',chunk=>err+=chunk)
+  try{
+    proc.stdin.write('first\n')
+    await Promise.race([started.promise,timeout])
+    proc.send('interrupt')
+    await Promise.race([interrupted.promise,timeout])
+    release.resolve()
+    proc.stdin.end('second\n/exit\n')
+    const [code]=await Promise.race([closed,timeout])
+    assert.equal(code,0,err)
+    assert.match(out,/Interrupted.*second succeeded/s)
+    assert.doesNotMatch(out,/\x1b\[/)
+    assert.equal(o.requests[1].body.messages.length,1)
+  }finally{
+    release.resolve()
+    if(proc.exitCode===null)proc.kill()
+    await closed
+  }
+})
+
+test('stream-json preserves validated user image blocks without copying data into events',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok,ok)
+  const image={type:'image',source:{type:'base64',media_type:'image/png',data:png}}
+  const input=[[say('inspect'),image],[image]].map(content=>JSON.stringify({type:'user',message:{content}})+'\n').join('')
+  const out=await cli(cwd,o,['-p','--input-format','stream-json','--output-format','stream-json'],input)
+  assert.deepEqual(o.requests[0].body.messages[0].content[1].source,image.source)
+  const last=o.requests[1].body.messages.at(-1)
+  assert.equal(last.content.length,1)
+  assert.deepEqual(last.content[0].source,image.source)
+  assert.ok(!out.includes(png))
+  assert.doesNotMatch(out,/\x1b\[/)
+})
+
+test('WebFetch request deadlines return a recoverable tool error instead of interrupting the turn',async t=>{
+  t.mock.method(http,'request',(_url:any,opts:any)=>{
+    const req=new EventEmitter()
+    return Object.assign(req,{end:()=>opts.signal.addEventListener('abort',()=>{
+      req.emit('error',new DOMException('HTTP aborted','AbortError'))
+    })})
+  })
+  const l=loop(t,{mode:'bypassPermissions'})
+  await l.tool(use('ToolSearch',{query:'select:WebFetch'}))
+  const keep=setTimeout(()=>{},1000)
+  try{
+    const result=await l.tool(use('WebFetch',{url:'http://8.8.8.8/',timeout:20}))
+    assert.equal(result.is_error,true)
+    assert.match(result.content,/timeout/i)
+  }finally{clearTimeout(keep)}
 })

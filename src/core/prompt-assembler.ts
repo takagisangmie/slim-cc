@@ -8,6 +8,13 @@ import {discoverSkills,skillList,extraDirectories} from './skills.ts'
 import type {Session} from './session.ts'
 
 export const breakpoint='__SYSTEM_PROMPT_STATIC_BREAKPOINT__'
+function gitRoot(cwd:string){
+  for(let dir=cwd;;dir=path.dirname(dir)){
+    const marker=fs.lstatSync(path.join(dir,'.git'),{throwIfNoEntry:false})
+    if(marker?.isDirectory()||marker?.isFile())return dir
+    if(dir===path.dirname(dir))return
+  }
+}
 function sources(cwd:string,globalDir?:string){
   const files=new Set<string>(),dirs:string[]=[]
   const add=(file:string)=>{
@@ -22,9 +29,10 @@ function sources(cwd:string,globalDir?:string){
     add(path.join(dir,'CLAUDE.md'))
     rules(dir)
   }
+  const root=gitRoot(cwd)??cwd
   for(let d=cwd;;d=path.dirname(d)){
     dirs.unshift(d)
-    if(path.dirname(d)===d)break
+    if(d===root)break
   }
   for(const dir of dirs){
     const main=path.join(dir,'CLAUDE.md'),native=path.join(dir,'.claude','CLAUDE.md')
@@ -39,11 +47,7 @@ function sources(cwd:string,globalDir?:string){
 const render=(files:string[])=>files.map(f=>f+'\n'+read(f)).join('\n')
 export function instructions(cwd:string,globalDir?:string){return render(sources(cwd,globalDir))}
 function repository(cwd:string){
-  let dir=cwd
-  while(!fs.existsSync(path.join(dir,'.git'))){
-    if(dir===path.dirname(dir))return 'not a repository'
-    dir=path.dirname(dir)
-  }
+  if(!gitRoot(cwd))return 'not a repository'
   const git=executable('git')
   if(!git)return 'Git unavailable'
   const r=spawnSync(git,['--no-optional-locks','-c','core.fsmonitor=false','status','--short','--branch','--untracked-files=normal'],
