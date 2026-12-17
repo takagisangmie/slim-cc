@@ -4,10 +4,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
+import {createServer} from 'node:http'
 import {mock,message,use,say,error,frames} from './mock-llm.ts'
 import {Anthropic} from '../src/providers/anthropic.ts'
 import {Compactor,threshold,micro,reserve} from '../src/core/compaction.ts'
-import {Loop,requeueWindow} from '../src/core/loop.ts'
+import {Loop,requeueWindow,subagentLimit} from '../src/core/loop.ts'
 import {Session} from '../src/core/session.ts'
 import {assemble,breakpoint} from '../src/core/prompt-assembler.ts'
 import {permission,modes} from '../src/core/permissions.ts'
@@ -27,7 +28,7 @@ const root=path.resolve(import.meta.dirname,'..')
 const scratch=path.join(root,'.scratch')
 fs.mkdirSync(scratch,{recursive:true})
 process.env.HOME=process.env.USERPROFILE=path.join(scratch,'test-home')
-for(const key of Object.keys(process.env))if(/^(ANTHROPIC_|OPENAI_|DEEPSEEK_|CLAUDE_(PROVIDER|EFFORT|SKILLS_DIR)|BASH_|OTEL_LOG_|CLAUDE_AUTOCOMPACT|MAX_MCP_OUTPUT_TOKENS)/.test(key))delete process.env[key]
+for(const key of Object.keys(process.env))if(/^(ANTHROPIC_|OPENAI_|DEEPSEEK_|CLAUDE_(PROVIDER|EFFORT|SKILLS_DIR|CODE_MAX_CONCURRENT_SUBAGENTS|CODE_RESTORE_CONFIG_FROM_BACKUP)|BASH_|OTEL_LOG_|CLAUDE_AUTOCOMPACT|MAX_MCP_OUTPUT_TOKENS)/.test(key))delete process.env[key]
 function tmp(t:any){
   const cwd=fs.mkdtempSync(path.join(scratch,'unit-'))
   t.after(()=>fs.rmSync(cwd,{recursive:true,force:true,maxRetries:5}))
@@ -361,6 +362,7 @@ test('real stdio MCP initializes, discovers, calls and limits tokens',async t=>{
 test('Streamable HTTP MCP JSON and SSE follow JSON-RPC ids',async t=>{
   const o=await mock(t,{json:{id:1,result:{}}},{json:{}},{json:{id:3,result:{tools:[{name:'hello',inputSchema:{type:'object'}}]}}},{events:[{id:4,result:{ok:true}}]})
   const c=new MCP({url:o.baseURL})
+  t.after(()=>c.close())
   assert.equal((await c.list('remote'))[0].name,'mcp__remote__hello')
   assert.ok((await c.call('hello',{stream:true})).ok)
   assert.deepEqual(o.requests[0].body.params.clientInfo,{name:'slim-cc',version:JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8')).version})
@@ -737,4 +739,243 @@ test('CLI flag and persisted keys are masked in replies and stream records',asyn
   assert.equal(second.includes(key),false)
   assert.equal(JSON.parse(second.split('\n').at(-1)!).result,'echo [REDACTED]')
   assert.ok(server.requests.every(r=>r.headers['x-api-key']===key))
+})
+
+test('background subagent cap uses memory defaults, overrides, immediate reservation and release',async t=>{
+  const limit='CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS',fourGiB=4*1024**3
+  assert.equal(subagentLimit({},fourGiB),32)
+  assert.equal(subagentLimit({},fourGiB+1),64)
+  for(const value of ['0','-3','1.5','invalid'])assert.equal(subagentLimit({[limit]:value},fourGiB),32)
+  process.env[limit]='1'
+  t.after(()=>{delete process.env[limit]})
+  const provider={model:'test',send:(_body:any,ctx:any)=>new Promise((_resolve,reject)=>{
+    ctx.signal.addEventListener('abort',()=>reject(ctx.signal.reason),{once:true})
+  })}
+  const l=loop(t,{provider,mode:'bypassPermissions',agents:{worker:{background:true}}})
+  const input={subagent_type:'worker',prompt:'pending'}
+  const first=await l.delegate(input)
+  const rejected=await l.tool(use('Agent',{prompt:'other',run_in_background:true}))
+  assert.ok(rejected.is_error)
+  assert.match(rejected.content,/subagent limit reached \(1\)/)
+  assert.equal((await l.tools.jobs.stop(first.task_id)).status,'stopped')
+  assert.equal(l.concurrency.active,0)
+  const second=await l.delegate(input)
+  assert.notEqual(second.task_id,first.task_id)
+  await l.close()
+  assert.equal(l.concurrency.active,0)
+  const failure=loop(t,{provider,agents:{worker:{background:true}},hooks:{SubagentStart:[()=>({decision:'block'})]}})
+  const failed=await failure.delegate(input)
+  assert.equal((await failure.tools.jobs.output(failed.task_id)).status,'failed')
+  assert.equal(failure.concurrency.active,0)
+})
+test('a nested agent can stop only the background agent it launched, even without ToolSearch',async t=>{
+  let ownerCalls=0
+  const events:any[]=[]
+  const provider={model:'test',send:async(body:any,ctx:any)=>{
+    if(ctx.model==='owned-worker')return new Promise((_resolve,reject)=>{
+      ctx.signal.addEventListener('abort',()=>reject(ctx.signal.reason),{once:true})
+    })
+    const step=++ownerCalls
+    if(step===1)return message(use('Agent',{subagent_type:'worker',prompt:'pending',run_in_background:true}))
+    const blocks=body.messages.at(-1).content
+    if(step===2){
+      assert.ok(body.tools.some((tool:any)=>tool.name==='TaskStop'))
+      assert.ok(!body.tools.some((tool:any)=>tool.name==='ToolSearch'))
+      const {task_id}=JSON.parse(blocks[0].content)
+      return message(use('TaskStop',{task_id:'foreign'}),use('TaskStop',{task_id}))
+    }
+    assert.equal(blocks[0].is_error,true)
+    assert.equal(JSON.parse(blocks[1].content).status,'stopped')
+    return message(say('owner finished'))
+  }}
+  const l=loop(t,{provider,mode:'bypassPermissions',agents:{owner:{tools:['Agent']},worker:{model:'owned-worker'}},emit:(x:any)=>events.push(x)})
+  assert.equal((await l.delegate({subagent_type:'owner',prompt:'delegate'})).result,'owner finished')
+  assert.equal(l.concurrency.active,0)
+  assert.equal(events.filter(x=>x.type==='tool_result'&&x.name==='TaskStop').length,2)
+})
+test('MCP stdio skips bad schemas individually and queues redacted notifications once',async t=>{
+  const cwd=tmp(t),events:any[]=[]
+  const o=await mock(t,ok,ok)
+  const tools=[null,{inputSchema:{type:'object'}},{name:'wrong',inputSchema:[]},
+    {name:'nested',inputSchema:{type:'object',properties:{foo:{type:'invalid'}}}},
+    {name:'bad-list',inputSchema:{type:'object',required:'key'}},
+    {name:'good',inputSchema:{type:'object',properties:{topic:{type:'string'}}}}]
+  save(path.join(cwd,'events.cjs'),[
+    "const send=x=>console.log(JSON.stringify({jsonrpc:'2.0',...x}))",
+    "require('readline').createInterface({input:process.stdin}).on('line',line=>{",
+    "const {id,method}=JSON.parse(line); if(!id)return",
+    "if(method==='tools/list'){send({method:'notifications/message',params:{data:'new-stdio-note',token:'hidden'}});send({id,result:{tools:"+JSON.stringify(tools)+"}})}",
+    "else if(method==='tools/call')send({id,result:{content:'good response'}})",
+    "else send({id,result:{}})})"
+  ].join('\n'))
+  const l=loop(t,{...o,cwd,mode:'bypassPermissions',mcpServers:{one:{command:process.execPath,args:['events.cjs']}},emit:(e:any)=>events.push(e)})
+  try{
+    await l.start()
+    assert.deepEqual(l.o.deferredNames.filter((n:string)=>n.startsWith('mcp__')),['mcp__one__good'])
+    assert.equal(events.filter(e=>e.type==='mcp_warning').length,5)
+    assert.equal(events.find(e=>e.type==='mcp_notification').params.token,'[REDACTED]')
+    await l.tool(use('ToolSearch',{query:'select:mcp__one__good'}))
+    assert.match((await l.tool(use('mcp__one__good',{topic:'docs'}))).content,/good response/)
+    await l.turn('first')
+    await l.turn('second')
+    assert.match(JSON.stringify(o.requests[0].body.messages),/new-stdio-note/)
+    assert.doesNotMatch(JSON.stringify(o.requests[0].body.messages),/hidden/)
+    assert.doesNotMatch(JSON.stringify(o.requests[1].body.messages),/new-stdio-note/)
+  }finally{await l.close()}
+})
+test('MCP Streamable HTTP receives standalone GET push and interleaved POST SSE without losing the result',async t=>{
+  const events:any[]=[],requests:any[]=[]
+  const pushed=Promise.withResolvers<void>()
+  const disconnected=Promise.withResolvers<void>()
+  const server=createServer(async(req,res)=>{
+    requests.push({method:req.method,session:req.headers['mcp-session-id']})
+    if(req.method==='GET'){
+      res.on('close',()=>disconnected.resolve())
+      res.writeHead(200,{'content-type':'text/event-stream'})
+      res.write(': heartbeat\r\nevent: message\r\ndata: {"jsonrpc":"2.0",\r\n')
+      res.write('data: "method":"notifications/message","params":{"message":"push-ready"}}\r\n\r\n')
+      return
+    }
+    let raw=''
+    for await(const chunk of req)raw+=chunk
+    const {id,method}=JSON.parse(raw)
+    if(!id){res.writeHead(202);res.end();return}
+    if(method==='tools/call'){
+      res.writeHead(200,{'content-type':'text/event-stream'})
+      res.write('data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"note":"inline-update"}}\n\n')
+      res.write('data: {"id":999,"result":{"wrong":true}}\n\n')
+      res.end('data: '+JSON.stringify({id,result:{value:'result-ok'}})+'\n\n')
+      return
+    }
+    const result=method==='tools/list'?{tools:[{name:'bad',inputSchema:{type:'array'}},{name:'fetch',inputSchema:{type:'object'}}]}:{}
+    res.writeHead(200,{'content-type':'application/json','Mcp-Session-Id':'local-session'})
+    res.end(JSON.stringify({jsonrpc:'2.0',id,result}))
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{server.closeAllConnections();server.close()})
+  const endpoint='http://127.0.0.1:'+((server.address() as any).port)
+  const o=await mock(t,ok)
+  const l=loop(t,{...o,mcpServers:{remote:{url:endpoint}},emit:(event:any)=>{
+    events.push(event)
+    if(event.params?.message==='push-ready')pushed.resolve()
+  }})
+  await l.start()
+  await Promise.race([pushed.promise,once(AbortSignal.timeout(5000),'abort').then(()=>{throw Error('SSE subscription timeout')})])
+  assert.equal(requests.find(r=>r.method==='GET').session,'local-session')
+  const client=l.tools.clients.get('remote')!
+  assert.equal((await client.call('fetch',{})).value,'result-ok')
+  assert.equal(events.filter(e=>e.type==='mcp_warning').length,1)
+  assert.equal(client.events.filter(e=>e.type==='mcp_notification').length,2)
+  await l.turn('show events')
+  assert.match(JSON.stringify(o.requests[0].body.messages),/push-ready.*inline-update/)
+  await l.close()
+  await Promise.race([disconnected.promise,once(AbortSignal.timeout(5000),'abort').then(()=>{throw Error('SSE connection still open')})])
+})
+
+test('fork skills execute isolated child turns and return their final text through both invocation paths',async t=>{
+  const cwd=tmp(t),events:any[]=[]
+  save(path.join(cwd,'.claude/skills/review/SKILL.md'),'---\ncontext: fork\nmodel: reviewer\nallowed-tools: [Read]\n---\nPRIVATE_SKILL $ARGUMENTS')
+  save(path.join(cwd,'item.txt'),'read me')
+  const o=await mock(t,message(say('main reply')),message(use('Read',{file_path:'item.txt'})),message(say('review complete')),message(say('slash complete')))
+  const l=loop(t,{...o,cwd,emit:(e:any)=>events.push(e)})
+  await l.turn('parent-only-history')
+  const tool=await l.tool(use('Skill',{skill:'review',args:'from-tool'}))
+  assert.equal(JSON.parse(tool.content).content,'review complete')
+  assert.equal(await l.turn('/review from-slash'),'slash complete')
+  assert.deepEqual(o.requests.map(r=>r.body.model),[o.model,'reviewer','reviewer','reviewer'])
+  assert.deepEqual(o.requests[1].body.tools.map((x:any)=>x.name),['Read'])
+  assert.match(JSON.stringify(o.requests[1].body.messages),/PRIVATE_SKILL from-tool/)
+  assert.match(JSON.stringify(o.requests[3].body.messages),/PRIVATE_SKILL from-slash/)
+  for(const r of o.requests.slice(1))assert.doesNotMatch(JSON.stringify(r.body.messages),/parent-only-history/)
+  assert.doesNotMatch(JSON.stringify(l.session.messages),/PRIVATE_SKILL|read me|tool_result/)
+  assert.equal(l.session.messages.at(-1)?.content[0].text,'slash complete')
+  assert.equal(l.provider.model,o.model)
+  assert.ok(events.some(e=>e.type==='assistant'&&e.session_id!==l.session.id))
+})
+test('trusted additional directories expose both skills and agents with local precedence in CLI and Loop',async t=>{
+  const cwd=tmp(t),first=tmp(t),second=tmp(t)
+  for(const [dir,name] of [[first,'one'],[second,'two']]){
+    save(path.join(dir,'.claude/skills',name,'SKILL.md'),'From '+name)
+    save(path.join(dir,'.claude/agents',name+'.md'),'---\ndescription: '+name+'\n---\nTask '+name)
+    save(path.join(dir,'.claude/skills/duplicate/SKILL.md'),'extra')
+  }
+  save(path.join(cwd,'.claude/skills/duplicate/SKILL.md'),'workspace')
+  const settings={permissions:{additionalDirectories:[path.relative(cwd,second)]}}
+  const flags=['--add-dir',first,'--settings',JSON.stringify(settings)]
+  const list=JSON.parse(await cli(cwd,{},['skills',...flags]))
+  assert.deepEqual(list.map((v:any)=>v.name).sort(),['duplicate','one','two'])
+  const names=JSON.parse(await cli(cwd,{},['agents',...flags]))
+  assert.ok(names.includes('one')&&names.includes('two'))
+  const o=await mock(t,message(say('delegated')))
+  const l=loop(t,{...o,...settings,cwd,addDir:[first],mode:'bypassPermissions'})
+  assert.deepEqual(l.o.roots,[cwd,first,second])
+  assert.equal(JSON.parse((await l.tool(use('Skill',{skill:'two'}))).content).content,'From two')
+  assert.equal(JSON.parse((await l.tool(use('Skill',{skill:'duplicate'}))).content).content,'workspace')
+  assert.equal((await l.delegate({subagent_type:'one',prompt:'describe'})).result,'delegated')
+  assert.match(JSON.stringify(o.requests[0].body.system),/Task one/)
+  assert.equal(loop(t,{cwd}).o.skills.has('two'),false)
+})
+test('UserPromptSubmit receives file and image path metadata per frame without attachment bytes',async t=>{
+  const cwd=tmp(t)
+  const o=await mock(t,ok,ok,ok)
+  const service=await mock(t,{json:{}},{json:{}},{json:{}})
+  const settings={hooks:{UserPromptSubmit:[{type:'http',url:service.baseURL}]}}
+  const frames=[
+    {type:'user',message:{content:'with file',attachments:[{type:'file',path:'docs/readme.md',size:17,data:'raw-file-bytes'}]}},
+    {type:'user',message:{content:[say('with image'),{type:'image',source:{path:'preview.png',data:'raw-image-bytes'}}]}},
+    {type:'user',message:{content:'empty'}}
+  ]
+  await cli(cwd,o,['-p','--input-format','stream-json','--settings',JSON.stringify(settings)],frames.map(x=>JSON.stringify(x)).join('\n'))
+  assert.deepEqual(service.requests.map(r=>r.body.attachments),[
+    [{type:'file',path:'docs/readme.md',size:17}],[{type:'image',path:'preview.png'}],[]])
+  assert.equal(service.requests[1].body.prompt,'with image')
+  assert.doesNotMatch(JSON.stringify(service.requests),/raw-(?:file|image)-bytes/)
+})
+test('long quoted Bash heredocs ignore literal lines but keep executable suffixes and unquoted input under review',t=>{
+  const opts={cwd:tmp(t),mode:'default',permissions:{allow:['Bash(cat:*)'],deny:['Bash(forbidden:*)'],ask:['Bash(review:*)']}}
+  const decide=(command:string)=>permission('Bash',{command},opts)
+  for(const q of ["'",'"']){
+    const doc='cat <<'+q+'DOCUMENT'+q+'\n'+'example text '.repeat(6000)+'\nforbidden example\nreview example\nrm example\nDOCUMENT'
+    assert.equal(decide(doc).action,'allow')
+    assert.equal(decide(doc+'\nforbidden actual').action,'deny')
+    assert.equal(decide(doc+'\nreview actual').reason,'ask rule')
+    assert.equal(decide(doc+'\necho done').action,'ask')
+  }
+  assert.equal(decide("cat <<-'EOF'\n\tforbidden example\n\tEOF").action,'allow')
+  assert.equal(decide("cat <<'EOF'\nforbidden test").action,'deny')
+  for(const header of ["cat > report.txt <<'EOF'",'cat <<"EOF" > report.txt']){
+    assert.equal(decide(header+'\nforbidden literal\nreview literal\nEOF').reason,'shell syntax requires review')
+    assert.equal(decide(header+'\nexample\nEOF\nforbidden actual').action,'deny')
+  }
+  assert.equal(decide("bash <<'EOF'\nforbidden test\nEOF").action,'deny')
+  assert.equal(decide('cat <<EOF\n$(echo expanded)\nEOF').action,'ask')
+  assert.equal(decide("cat <<'EOF' | sh\nforbidden actual\nEOF").action,'deny')
+})
+test('backup restoration is opt-in, validates JSON before replacing and preserves the backup',async t=>{
+  const cwd=tmp(t),env={CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP:'1'}
+  const auth=path.join(cwd,'.clone/auth.json'),mcp=path.join(cwd,'.clone/mcp.json'),settings=path.join(cwd,'settings.json')
+  const profile=JSON.stringify({provider:'openai',model:'recovered',apiKey:'hidden-restore-value'})
+  save(auth,'{bad-json')
+  save(auth+'.bak',profile)
+  await assert.rejects(cli(cwd,{},['auth','status']),/Invalid configuration/)
+  assert.equal(fs.readFileSync(auth,'utf8'),'{bad-json')
+  const status=await cli(cwd,{env},['auth','status'])
+  assert.doesNotMatch(status,/hidden-restore-value/)
+  assert.equal(JSON.parse(status).model,'recovered')
+  assert.equal(fs.readFileSync(auth,'utf8'),profile)
+  assert.equal(fs.readFileSync(auth+'.bak','utf8'),profile)
+  if(!win)assert.equal(fs.statSync(auth).mode&0o777,0o600)
+  save(mcp,'')
+  save(mcp+'.bak','{"fixture":{"command":"unstarted"}}')
+  assert.deepEqual(JSON.parse(await cli(cwd,{env},['mcp','list'])),['fixture'])
+  assert.equal(fs.readFileSync(mcp,'utf8'),fs.readFileSync(mcp+'.bak','utf8'))
+  save(settings,'broken')
+  save(settings+'.bak','[1]')
+  await assert.rejects(cli(cwd,{env},['doctor','--settings',settings]),/Invalid configuration backup/)
+  assert.equal(fs.readFileSync(settings,'utf8'),'broken')
+  save(settings+'.bak','{"model":"from-backup"}')
+  assert.equal(JSON.parse(await cli(cwd,{env},['doctor','--settings',settings])).model,'from-backup')
+  save(settings+'.bak','{"model":"stale"}')
+  assert.equal(JSON.parse(await cli(cwd,{env},['doctor','--settings',settings])).model,'from-backup')
 })

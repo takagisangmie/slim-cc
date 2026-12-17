@@ -1,9 +1,35 @@
 import {spawn} from 'node:child_process'
 import {createInterface} from 'node:readline'
 import {childEnv,positive,type Schema} from './shared.ts'
+import {safeJSON,redact} from './guardrails.ts'
 import {killTree} from '../tools/shell.ts'
 
 export const mcpLimit=()=>positive(process.env.MAX_MCP_OUTPUT_TOKENS,25000)
+const record=(v:any)=>v!==null&&typeof v==='object'&&!Array.isArray(v)
+const kinds=new Set(['object','array','string','integer','number','boolean','null'])
+function schema(value:any,depth=0):boolean{
+  if(depth>32||!record(value))return false
+  if(value.type!==undefined){
+    const types=Array.isArray(value.type)?value.type:[value.type]
+    if(!types.length||types.some((v:any)=>!kinds.has(v)))return false
+  }
+  if(value.required!==undefined&&(!Array.isArray(value.required)||value.required.some((s:any)=>typeof s!=='string')))return false
+  if(value.enum!==undefined&&(!Array.isArray(value.enum)||!value.enum.length))return false
+  if(value.properties!==undefined&&(!record(value.properties)||Object.values(value.properties).some(v=>!schema(v,depth+1))))return false
+  for(const field of ['items','additionalProperties']){
+    const v=value[field]
+    if(v!==undefined&&typeof v!=='boolean'&&!schema(v,depth+1))return false
+  }
+  for(const field of ['oneOf','allOf','anyOf']){
+    const v=value[field]
+    if(v!==undefined&&(!Array.isArray(v)||!v.length||v.some((item:any)=>!schema(item,depth+1))))return false
+  }
+  return true
+}
+function validTool(t:any){
+  return record(t)&&typeof t.name==='string'&&/^[\w.-]+$/.test(t.name)&&
+    (t.description===undefined||typeof t.description==='string')&&t.inputSchema?.type==='object'&&schema(t.inputSchema)
+}
 export class MCP {
   config:any
   cwd:string
@@ -11,30 +37,80 @@ export class MCP {
   id=0
   session=''
   pending=new Map<number,Function>()
-  constructor(config:any,cwd=process.cwd()){this.config=config;this.cwd=cwd}
+  server=''
+  events:any[]=[]
+  onEvent?:(event:any)=>void
+  controller=new AbortController()
+  constructor(config:any,cwd=process.cwd(),onEvent?:(event:any)=>void){
+    this.config=config;this.cwd=cwd;this.onEvent=onEvent
+  }
+  record(event:any){
+    const safe=JSON.parse(safeJSON({server:this.server,...event}))
+    if(this.events.length>=64)this.events.shift()
+    this.events.push(safe)
+    this.onEvent?.(safe)
+    if(!this.onEvent&&safe.type==='mcp_warning')console.warn(safe.message)
+  }
+  warn(message:string){this.record({type:'mcp_warning',message:'MCP '+this.server+': '+message})}
+  notification(message:any){
+    if(!record(message)||'id' in message||typeof message.method!=='string'||!message.method.startsWith('notifications/'))return false
+    const raw=safeJSON(message.params??{})
+    this.record({type:'mcp_notification',method:message.method.slice(0,256),
+      params:raw.length>4096?{truncated:true,preview:raw.slice(0,4000)}:JSON.parse(raw)})
+    return true
+  }
+  headers(){
+    return {...this.config.headers,...(this.session?{'Mcp-Session-Id':this.session}:{})}
+  }
+  async stream(response:Response,id?:number){
+    let buffer='',result:any
+    const frame=(piece:string)=>{
+      const data=piece.split(/\r?\n/).filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trimStart()).join('\n')
+      if(!data||data==='[DONE]')return
+      let obj
+      try{obj=JSON.parse(data)}catch{this.warn('Invalid SSE message');return}
+      if(!this.notification(obj)&&id!==undefined&&obj?.id===id)result=obj
+    }
+    for await(const chunk of response.body!.pipeThrough(new TextDecoderStream())){
+      const pieces=(buffer+chunk).split(/\r?\n\r?\n/)
+      buffer=pieces.pop()!
+      for(const piece of pieces)frame(piece)
+      if(result)return result
+      if(buffer.length>4*1024*1024)throw Error('MCP SSE frame too large')
+    }
+    if(buffer)frame(buffer)
+    return result
+  }
+  async subscribe(){
+    const signal=this.controller.signal
+    try{
+      const response=await fetch(this.config.url,{headers:{...this.headers(),accept:'text/event-stream','MCP-Protocol-Version':'2025-03-26'},
+        signal,redirect:'error'})
+      if(!response.ok||!response.headers.get('content-type')?.includes('text/event-stream')){
+        await response.body?.cancel()
+        if(![404,405].includes(response.status))this.warn('Event subscription unavailable ('+response.status+')')
+        return
+      }
+      await this.stream(response)
+    }catch(e:any){if(!signal.aborted)this.warn('Event stream stopped: '+redact(e.message))}
+  }
   async rpc(method:string,params:any={},notify=false){
     const id=++this.id
     const msg=JSON.stringify({jsonrpc:'2.0',...(notify?{}:{id}),method,params})
     let res:any
     if(this.config.url){
-      const headers:any={'content-type':'application/json',accept:'application/json, text/event-stream',...this.config.headers}
-      if(this.session)headers['Mcp-Session-Id']=this.session
+      const headers:any={'content-type':'application/json',accept:'application/json, text/event-stream',...this.headers()}
       if(method!=='initialize')headers['MCP-Protocol-Version']='2025-03-26'
-      const response=await fetch(this.config.url,{method:'POST',headers,body:msg,signal:AbortSignal.timeout(30000)})
+      const response=await fetch(this.config.url,{method:'POST',headers,body:msg,redirect:'error',signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(30000)])})
       if(!response.ok)throw Error('MCP HTTP '+response.status)
       this.session=response.headers.get('Mcp-Session-Id')||this.session
-      if(notify){await response.body?.cancel();return}
-      if(response.headers.get('content-type')?.includes('text/event-stream')){
-        let buf=''
-        outer:for await(const b of response.body!.pipeThrough(new TextDecoderStream())){
-          const lines=(buf+b).split(/\r?\n/)
-          buf=lines.pop()!
-          for(const l of lines)if(l.startsWith('data:')){
-            const obj=JSON.parse(l.slice(5))
-            if(obj.id===id){res=obj;break outer}
-          }
-        }
-      }else res=await response.json()
+      const sse=response.headers.get('content-type')?.includes('text/event-stream')
+      if(notify){
+        if(sse)void this.stream(response).catch(()=>{})
+        else await response.body?.cancel()
+        return
+      }
+      res=sse?await this.stream(response,id):await response.json()
     }else{
       if(!this.proc){
         const c=this.proc=spawn(this.config.command,this.config.args||[],{cwd:this.cwd,windowsHide:true,
@@ -42,7 +118,7 @@ export class MCP {
         const fail=()=>{for(const done of this.pending.values())done({error:{message:'MCP disconnected'}})}
         c.on('error',fail);c.on('close',fail);c.stdin.on('error',fail)
         createInterface({input:c.stdout}).on('line',line=>{
-          try{const m=JSON.parse(line);this.pending.get(m.id)?.(m)}catch{}
+          try{const m=JSON.parse(line);if(!this.notification(m))this.pending.get(m.id)?.(m)}catch{this.warn('Invalid stdio message')}
         })
       }
       res=await new Promise(resolve=>{
@@ -59,15 +135,23 @@ export class MCP {
     return res.result
   }
   async list(server:string){
-    await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'slim-cc',version:'2.1.348-slim.2'}})
+    this.server=server
+    await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'slim-cc',version:'2.1.351-slim.1'}})
     await this.rpc('notifications/initialized',{},true)
     const tools:Schema[]=[]
     let cursor
     do{
       const page=await this.rpc('tools/list',{cursor})
-      for(const t of page.tools)tools.push({name:'mcp__'+server+'__'+t.name,description:t.description||t.name,input_schema:t.inputSchema,isDeferred:true})
+      for(const [index,t] of page.tools.entries()){
+        if(!validTool(t)){
+          this.warn('Skipped malformed tool schema at index '+index)
+          continue
+        }
+        tools.push({name:'mcp__'+server+'__'+t.name,description:t.description||t.name,input_schema:t.inputSchema,isDeferred:true})
+      }
       cursor=page.nextCursor
     }while(cursor)
+    if(this.config.url&&this.config.subscribe!==false)void this.subscribe()
     return tools
   }
   async call(name:string,args:any){
@@ -76,5 +160,5 @@ export class MCP {
     if(r.isError)throw Error(body.slice(0,limit))
     return Buffer.byteLength(body)>limit?{truncated:true,preview:Buffer.from(body).subarray(0,limit).toString()}:r
   }
-  close(){if(this.proc)killTree(this.proc)}
+  close(){this.controller.abort();if(this.proc)killTree(this.proc)}
 }

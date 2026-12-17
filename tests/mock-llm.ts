@@ -23,6 +23,7 @@ export function frames(msg:any){
 export async function mock(t:any,...script:any[]){
   const requests:any[]=[]
   const server=createServer(async(req,res)=>{
+    if(req.method==='GET'){res.writeHead(405);res.end();return}
     let body=''
     req.setEncoding('utf8')
     for await(const b of req)body+=b

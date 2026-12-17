@@ -2,7 +2,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
 import {read,template,labels} from './shared.ts'
-import {discoverSkills,skillList} from './skills.ts'
+import {discoverSkills,skillList,extraDirectories} from './skills.ts'
 import type {Session} from './session.ts'
 
 export const breakpoint='__SYSTEM_PROMPT_STATIC_BREAKPOINT__'
@@ -27,7 +27,7 @@ export function assemble(session:Session,opts:any,names:string[],running:string[
   const env=labels.context+'\n'+session.cwd+'\n'+session.memory()
   const move=opts.moveContext&&!opts.systemPrompt
   const deferred=opts.deferredNames?.filter((name:string)=>!names.includes(name))||[]
-  const skills=skillList(opts.skills??discoverSkills(session.cwd))
+  const skills=skillList(opts.skills??discoverSkills(session.cwd,extraDirectories(session.cwd,opts)))
   const agents=Array.from(opts.agentDefinitions?.values()||[],({name,description}:any)=>({name,description}))
   const dynamic=[!opts.systemPrompt&&instructions(session.cwd,opts.globalDir),!move&&!opts.systemPrompt&&env,
     labels.tools+' '+names.join(', '),

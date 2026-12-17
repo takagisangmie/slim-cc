@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import {createHash} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 
 // The SEA linker supplies this lexical binding only inside its bundle.
 declare const __prompts:Readonly<Record<string,string>>
@@ -45,6 +45,34 @@ export function inside(root:string,p:string){
 export function save(file:string,value:string,append=false){
   fs.mkdirSync(path.dirname(file),{recursive:true})
   fs.writeFileSync(file,value,{flag:append?'a':'w',mode:0o600})
+}
+// Keep the last good backup intact. Never replace a damaged file with unvalidated JSON.
+export function readConfig(file:string,optional=true,validate:(data:any)=>boolean=()=>true){
+  file=path.resolve(file)
+  if(optional&&!fs.existsSync(file))return {}
+  const parse=(raw:string)=>{
+    const data=JSON.parse(raw.replace(/^\uFEFF/,''))
+    if(!data||Array.isArray(data)||typeof data!=='object'||!validate(data))throw Error('Invalid configuration')
+    return data
+  }
+  const raw=fs.readFileSync(file,'utf8')
+  try{return parse(raw)}catch{
+    const backup=file+'.bak'
+    if(process.env.CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP!=='1'||!fs.existsSync(backup)||
+        canonical(file)!==file||canonical(backup)!==backup||!fs.lstatSync(backup).isFile()){
+      throw Error('Invalid configuration file: '+file)
+    }
+    const content=fs.readFileSync(backup,'utf8')
+    let data
+    try{data=parse(content)}catch{throw Error('Invalid configuration backup: '+backup)}
+    const temp=file+'.'+randomUUID()
+    try{
+      fs.writeFileSync(temp,content,{flag:'wx',mode:0o600})
+      if(process.platform!=='win32')fs.chmodSync(temp,0o600)
+      fs.renameSync(temp,file)
+    }finally{fs.rmSync(temp,{force:true})}
+    return data
+  }
 }
 export const line = (file:string,obj:any)=> save(file,JSON.stringify(obj)+'\n',true)
 export const read = (p:string)=>fs.existsSync(p)?fs.readFileSync(p,'utf8'):''

@@ -72,20 +72,27 @@ function skillHeader(file:string){
   }finally{fs.closeSync(fd)}
 }
 const validName=(name:any)=>typeof name==='string'&&/^[\p{L}\p{N}_.:-]+$/u.test(name)
-export function discoverSkills(cwd:string){
+export function extraDirectories(cwd:string,opts:any){
+  const values=[opts.addDir??[],opts.permissions?.additionalDirectories??[]]
+  if(values.some(list=>!Array.isArray(list)||list.some(v=>typeof v!=='string'||!v.trim())))throw Error('Invalid additional directories')
+  return [...new Set<string>(values.flat().map(v=>canonical(path.resolve(cwd,v))))].filter(dir=>dir!==cwd)
+}
+export function discoverSkills(cwd:string,extra:string[]=[]){
   const found=new Map<string,any>()
   const main=mainProject(cwd)
   const override=process.env.CLAUDE_SKILLS_DIR
   const roots=override?[path.resolve(cwd,override)]:[path.join(os.homedir(),'.claude','skills')]
   if(main)roots.push(path.join(main,'.claude','skills'))
-  roots.push(path.join(cwd,'.claude','skills'))
+  for(const base of [...extra,cwd])roots.push(path.join(base,'.claude','skills'))
   function add(file:string,fallback:string){
     if(!valid(file))return
     const meta=skillHeader(file),name=meta.name||fallback
     if(validName(name))found.set(name,{...meta,name,description:meta.description||'',path:file})
   }
-  const commands=path.join(cwd,'.claude','commands')
-  for(const e of entries(commands))if(e.isFile()&&e.name.endsWith('.md'))add(path.join(commands,e.name),e.name.slice(0,-3))
+  for(const base of [...extra,cwd]){
+    const commands=path.join(base,'.claude','commands')
+    for(const e of entries(commands))if(e.isFile()&&e.name.endsWith('.md'))add(path.join(commands,e.name),e.name.slice(0,-3))
+  }
   for(const root of roots)for(const e of entries(root)){
     if(e.isDirectory())add(path.join(root,e.name,'SKILL.md'),e.name)
   }
@@ -101,7 +108,7 @@ export function loadSkill(skills:Map<string,any>,name:string,args=''){
   return body.trim().replace(/\$\{CLAUDE_SKILL_DIR\}|\$ARGUMENTS/g,token=>token==='$ARGUMENTS'?args:path.dirname(skill.path))
 }
 
-export function discoverAgents(cwd:string,inline:any={}){
+export function discoverAgents(cwd:string,inline:any={},extra:string[]=[]){
   const found=new Map<string,any>()
   function add(name:string,data:any){
     if(!validName(name)||!data||typeof data!=='object')throw Error('Invalid agent definition')
@@ -111,7 +118,7 @@ export function discoverAgents(cwd:string,inline:any={}){
     if(data.isolation&&data.isolation!=='worktree')throw Error('Invalid agent isolation')
     found.set(name,{...data,name,tools})
   }
-  for(const root of [os.homedir(),cwd]){
+  for(const root of [os.homedir(),...extra,cwd]){
     const dir=path.join(root,'.claude','agents')
     for(const e of entries(dir)){
       if(!e.isFile()||!e.name.endsWith('.md'))continue

@@ -1,49 +1,59 @@
 # slim-cc
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.348-slim.2`）** 是一款零运行时依赖、原生直连 API Key 的跨平台单文件洁净室编码 CLI，对齐上游 **`2.1.348`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.351-slim.1`）** 是一款无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
-> 隶属 `slim-*` 洁净室精简编码 Agent 家族：
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.348-slim.2`，87–121 MiB —— Node 24 SEA · Skills · 自定义后台子代理 · Hooks · Worktree）
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.31-slim.2`，8.3–23.6 MiB —— Go + Windows 内嵌 Python 3.13.3/`rg` · Cascade · Swarm · `update_steps` · ACP）
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.177.4-slim.2`，6.5–11.2 MiB —— Go + Windows 内嵌 `rg` · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
+> 隶属 `slim-*` 洁净室精简编码代理家族
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.1` · Node 24 单文件 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.1` · Go + Windows 内嵌 Python 3.13.3/`rg` · Cascade · Swarm · `update_steps` · ACP）
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.1` · Go + Windows 内嵌 `rg` · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
 ---
 
 ## 核心特性
 
-- **双协议直接接入 API Key**
+- **双协议直接接入 API 密钥**
   - 同时支持 **Anthropic Messages API**（`/v1/messages`，`x-api-key`）与 **OpenAI Chat Completions API**（`/v1/chat/completions`，`Authorization: Bearer`，开箱兼容 OpenAI、DeepSeek、OpenRouter、Ollama、vLLM）。
   - 配置优先级：CLI 参数（`--provider`、`--api-key`、`--base-url`、`--model`）→ 环境变量（`ANTHROPIC_*`、`OPENAI_*`、`DEEPSEEK_API_KEY`、`CLAUDE_PROVIDER`）→ 本地持久化凭据（`auth login [--global]` / `/login` / `/config`）。
-  - 命令行输出、流式事件、日志、Hook 与遥测均自动对活跃密钥动态脱敏。
+  - 命令行输出、流式事件、日志、钩子与遥测均自动对活跃密钥动态脱敏。
 - **跨平台单文件开箱即用**
   - 基于 Node 24 SEA 将全部 20 个 TypeScript 模块与 6 份提示词资源打入单个可执行文件，零 npm 运行时依赖，无需宿主机安装 Node.js、npm、Python 或 Git。
-  - **Linux / macOS**：`Bash` 工具直接使用 `/bin/bash`（回退 `/bin/sh`）并通过进程组 `-pid` 回收子进程；`PowerShell` 工具需宿主机安装 `pwsh`。
-  - **Windows**：`PowerShell` 工具按 `pwsh` → 系统自带 Windows PowerShell 5.1（UTF-8）→ `cmd.exe` 自动回退；`Bash` 工具需兼容的 Git Bash。
+  - **Linux / macOS**：`Bash` 工具直接使用 `/bin/bash`（回退 `/bin/sh`）并通过进程组 `-pid` 回收子进程。`PowerShell` 工具需宿主机安装 `pwsh`。
+  - **Windows**：`PowerShell` 工具按 `pwsh` → 系统自带 Windows PowerShell 5.1（UTF-8）→ `cmd.exe` 自动回退。`Bash` 工具需兼容的 Git Bash。
   - 无 Git 时工作树隔离自动回退为过滤后的目录副本（`dircopy`）。
-- **完整 Agent 引擎（对齐 `2.1.348`）**
-  - **Agent Skills**：从 `.claude/skills/*/SKILL.md`、`~/.claude/skills/*/SKILL.md` 与 `.claude/commands/*.md` 渐进式发现，支持 `Skill` 工具与 `/<skill>` 按需加载，自动展开 `${CLAUDE_SKILL_DIR}` 和 `$ARGUMENTS`。
-  - **文件化自定义 Subagents**：支持 `.claude/agents/*.md`、`~/.claude/agents/*.md` 与 `--agents JSON`，支持 `tools`、`model`、`effort`、`isolation: "worktree"`、`background: true` 及独立 `autoCompactWindow`。
-  - **会话级 `--worktree` / `-w`**（支持 `head`/`fresh`）、**扩展 Hooks**（`PreToolUse`、`PostToolUse`、`PostToolBatch`、`UserPromptSubmit`、`WorktreeCreate`、`WorktreeRemove`、`PreModelSwitch`、`ConfigChange`、`Stop` + **HTTP Hook** 与 `CLAUDE_EFFORT` 注入）、**MCP**（stdio / Streamable HTTP）、**Plan 模式**、**两级 `stale_read` 校验**与**自动压缩熔断**。
+- **代理引擎（对齐 `2.1.351`）**
+  - **代理技能**：从 `.claude/skills/*/SKILL.md`、`~/.claude/skills/*/SKILL.md` 与 `.claude/commands/*.md` 渐进式发现，支持 `Skill` 工具与 `/<skill>` 按需加载，自动展开 `${CLAUDE_SKILL_DIR}` 和 `$ARGUMENTS`。
+  - **文件化自定义子代理**：支持 `.claude/agents/*.md`、`~/.claude/agents/*.md` 与 `--agents JSON`，支持 `tools`、`model`、`effort`、`isolation: "worktree"`、`background: true` 及独立 `autoCompactWindow`。
+  - **会话级 `--worktree` / `-w`**（支持 `head`/`fresh`）、**扩展钩子**（`PreToolUse`、`PostToolUse`、`PostToolBatch`、`UserPromptSubmit`、`WorktreeCreate`、`WorktreeRemove`、`PreModelSwitch`、`ConfigChange`、`Stop` + **HTTP 钩子** 与 `CLAUDE_EFFORT` 注入）、**MCP**（标准输入输出与流式 HTTP）、**计划模式**、**两级 `stale_read` 校验**与**自动压缩熔断**。
 
 ---
+
+## 2.1.351-slim.1 的代理更新
+
+- 同一会话的各级子代理共享 **64 个后台并发名额**，总内存不超过 4 GiB 时默认为 **32 个**。可把 `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` 设为正整数来调整上限。超限时会立即返回错误。子代理可用启动后台任务时取得的任务编号调用 `TaskStop`，停止自己启动的后台代理。
+- 在技能文件头部设置 `context: fork`，技能会在独立对话中运行。`/技能名 参数` 和 `Skill` 工具都会返回子代理的最终答复。子代理继承父代理的权限限制。可用 `--add-dir 路径` 或 `permissions.additionalDirectories` 加入受信项目，从中发现技能与自定义代理。
+- MCP 逐项跳过格式错误的工具定义，并记录 `mcp_warning` 告警。通过标准输入输出、HTTP 响应流或服务端 SSE 通道接收的通知会记录为 `mcp_notification` 事件。下一次模型请求会将队列中的通知作为不受信任的数据加入上下文。在 HTTP 服务器配置中设置 `"subscribe": false` 可关闭单独的 GET 订阅。
+- 使用 `--input-format stream-json` 时，可在用户输入帧或其消息中传入 `"attachments":[{"type":"image","path":"preview.png"}]`。`UserPromptSubmit` 钩子会收到文件或图片的路径等元数据，不传入附件内容。
+- Bash 权限规则会跳过 `cat` 命令中由带引号的结束标记界定的正文。输出重定向、结束标记之后的命令、解释器输入及未加引号的展开仍须检查。
+
+启动前设置 `CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP=1`，即可在配置损坏时从同目录下有效的 `.bak` 文件恢复。支持 `--settings` 指定的文件、`.clone/mcp.json` 及工作区和用户目录的认证文件。例如，`.clone/auth.json.bak` 可用于恢复 `.clone/auth.json`。恢复后会保留备份，认证备份应与原始凭据同等保护。
 
 ## 快速开始
 
 前往 [GitHub Releases](https://github.com/takagisangmie/slim-cc/releases) 下载对应平台单文件及同一版本的 `SHA256SUMS.txt`：
 
-| 系统 | 架构 | 下载文件 | 体积（`v2.1.348-slim.2`） |
-|---|---|---|---:|
-| Windows | x64 | `slim-cc-windows-amd64.exe` | 86.95 MiB |
-| macOS | Apple Silicon | `slim-cc-darwin-arm64` | 116.30 MiB |
-| macOS | Intel | `slim-cc-darwin-amd64` | 120.21 MiB |
-| Linux | x64 | `slim-cc-linux-amd64` | 121.19 MiB |
-| Linux | ARM64 | `slim-cc-linux-arm64` | 117.88 MiB |
+| 系统 | 架构 | 下载文件 |
+|---|---|---|
+| Windows | x64 | `slim-cc-windows-amd64.exe` |
+| macOS | Apple Silicon | `slim-cc-darwin-arm64` |
+| macOS | Intel | `slim-cc-darwin-amd64` |
+| Linux | x64 | `slim-cc-linux-amd64` |
+| Linux | ARM64 | `slim-cc-linux-arm64` |
 
 ### macOS 与 Linux
 
-Linux 产物依赖与内嵌 Node 24 兼容的 glibc 环境；macOS 产物采用临时（ad-hoc）签名，未经公证。
+Linux 产物依赖与内嵌 Node 24 兼容的 glibc 环境。macOS 产物采用临时签名，未经公证。
 
 ```sh
 (
@@ -77,7 +87,7 @@ Get-FileHash -Algorithm SHA256 .\slim-cc-windows-amd64.exe
 
 ### 认证与日常使用
 
-以下示例假定已将可执行文件放入 `PATH` 并命名为 `slim-cc`（或直接写完整路径），并已通过环境变量或交互登录配置 API Key：
+以下示例假定已将可执行文件放入 `PATH` 并命名为 `slim-cc`（或直接写完整路径），并已通过环境变量或交互登录配置 API 密钥：
 
 ```sh
 slim-cc auth login --provider openai --base-url https://api.deepseek.com --model deepseek-chat
@@ -108,11 +118,11 @@ node --test tests/layer1.test.ts
 node --test tests/standalone.test.ts
 ```
 
-可用 `node scripts/build-sea.mjs --out PATH` 指定输出路径。[GitHub Actions](.github/workflows/ci-release.yml) 会在全部 5 个原生平台上自动构建并跑完离线与单文件测试，推送 `v*` 标签后自动汇总发布 Release。
+可用 `node scripts/build-sea.mjs --out PATH` 指定输出路径。[GitHub Actions](.github/workflows/ci-release.yml) 会在全部 5 个原生平台上自动构建并跑完离线与单文件测试，推送 `v*` 标签后自动汇总发布版本。
 
 ---
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.348-slim.2` 对应上游 `2.1.348`）。
-- **免责声明**：本项目为面向研究与本地 API Key 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.1` 对应上游 `2.1.351`）。
+- **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

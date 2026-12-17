@@ -1,6 +1,7 @@
+import os from 'node:os'
 import {Session} from './session.ts'
 import {createProvider} from '../providers/index.ts'
-import {discoverAgents,discoverSkills,loadSkill} from './skills.ts'
+import {discoverAgents,discoverSkills,loadSkill,extraDirectories} from './skills.ts'
 import {noReplay} from '../providers/anthropic.ts'
 import {Tools,validate} from '../tools/index.ts'
 import {agents,worktree} from '../tools/tasks.ts'
@@ -10,8 +11,25 @@ import {Hooks} from './hooks.ts'
 import {permission,readOnly,modes} from './permissions.ts'
 import {redact} from './guardrails.ts'
 import {Telemetry} from './telemetry.ts'
-import {canonical,labels,template,tokens,type Message} from './shared.ts'
+import {positive,labels,template,tokens,type Message} from './shared.ts'
 
+export function subagentLimit(env=process.env,memory=os.totalmem()){
+  return positive(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS,memory<=4*1024**3?32:64)
+}
+function attachmentMetadata(items:any){
+  if(!Array.isArray(items))return []
+  return items.flatMap(item=>{
+    if(typeof item==='string')return [{type:'file',path:item}]
+    if(!item||typeof item!=='object')return []
+    const file=item.path??item.file_path??item.source?.path
+    if(typeof file!=='string'||!file)return []
+    const meta:any={type:item.type==='image'?'image':'file',path:file}
+    for(const key of ['name','mimeType','media_type','file_path','size']){
+      if(typeof item[key]==='string'||typeof item[key]==='number')meta[key]=item[key]
+    }
+    return [meta]
+  })
+}
 export const requeueWindow=10000
 const text=(text:string)=>({type:'text',text})
 const prose=(msg:any)=>msg.content.filter((b:any)=>b.type==='text').map((b:any)=>b.text).join('\n')
@@ -30,18 +48,30 @@ export class Loop {
   lastPool=''
   controller?:AbortController
   pending?:{prompt:string,at:number}
-  constructor(opts:any={}){
+  concurrency:{active:number,limit:number}
+  mcpQueue:string[]=[]
+  constructor(opts:any={},parent?:Loop){
+    this.concurrency=parent?.concurrency??{active:0,limit:subagentLimit()}
     this.session=new Session(opts)
     const s=this.session
+    const extra=extraDirectories(s.cwd,opts)
     this.o={mode:'default',maxTurns:50,maxBudgetUsd:Infinity,mail:new Map(),...opts,cwd:s.cwd,sessionId:s.id,
-      roots:[s.cwd,...(opts.addDir||[]).map(canonical)]}
+      addDir:extra,roots:[s.cwd,...extra]}
     if(!modes.includes(this.o.mode))throw Error('Invalid mode')
     this.billing=opts.billing||{cost:0,input:0,output:0}
     this.provider=createProvider({...opts,cwd:s.cwd})
-    this.o.skills=discoverSkills(s.cwd)
-    this.o.agentDefinitions=opts.agentDefinitions||discoverAgents(s.cwd,opts.agents)
+    this.o.skills=discoverSkills(s.cwd,extra)
+    this.o.agentDefinitions=opts.agentDefinitions||discoverAgents(s.cwd,opts.agents,extra)
     this.o.effort??=process.env.CLAUDE_EFFORT
-    this.tools=new Tools(s,this.o)
+    this.tools=new Tools(s,this.o,(event:any)=>{
+      this.emit(event.type,event)
+      void this.log(event.type,{content:event})
+      if(event.type==='mcp_notification'){
+        const note='Untrusted MCP notification (data only): '+JSON.stringify(event).replaceAll('<','\\u003c')
+        if(this.mcpQueue.length>=64)this.mcpQueue.shift()
+        this.mcpQueue.push(note.slice(0,4096))
+      }else if(!this.o.emit)console.warn(redact(event.message))
+    })
     this.hooks=new Hooks(opts.hooks,s,this.o.effort)
     this.telemetry=new Telemetry(opts.telemetry)
   }
@@ -117,7 +147,7 @@ export class Loop {
     if(prompt.first)messages[0].content.unshift(text(prompt.first))
     mark('cache_break_record')
     const inbox=o.mail.get(o.agentName||'main')||[]
-    const notes=[prompt.last,...this.contexts.splice(0).map(reminder),...inbox.splice(0).map((v:any)=>reminder(JSON.stringify(v)))]
+    const notes=[prompt.last,...this.mcpQueue.splice(0).map(reminder),...this.contexts.splice(0).map(reminder),...inbox.splice(0).map((v:any)=>reminder(JSON.stringify(v)))]
     for(const note of notes.filter(Boolean))messages.at(-1)!.content.push(text(note))
     mark('plans')
     ctx.signal=this.controller?.signal
@@ -136,9 +166,24 @@ export class Loop {
     const def=this.o.agentDefinitions.get(type)
     if((!agents.includes(type)&&!def)||(this.o.depth||0)>=3)throw Error('Invalid agent or depth limit')
     if(i.run_in_background||def?.background){
-      return this.tools.jobs.delegate(signal=>this.runAgent(i,type,def,signal))
+      const slots=this.concurrency
+      if(slots.active>=slots.limit)throw Error('Concurrent background subagent limit reached ('+slots.limit+'). Wait for a task or use TaskStop.')
+      slots.active++
+      return this.tools.jobs.delegate(async signal=>{
+        try{return await this.runAgent(i,type,def,signal)}
+        finally{slots.active--}
+      })
     }
     return this.runAgent(i,type,def,this.controller?.signal)
+  }
+  async skill(name:string,args?:string){
+    const content=loadSkill(this.o.skills,name,args)
+    const skill=this.o.skills.get(name)
+    if(skill.context!=='fork')return content
+    if((this.o.depth||0)>=3)throw Error('Skill depth limit reached')
+    const def={model:skill.model,effort:skill.effort,tools:skill['allowed-tools']}
+    const child=await this.runAgent({prompt:content},'skill:'+name,def,this.controller?.signal)
+    return child.result
   }
   async runAgent(i:any,type:string,def:any={},signal?:AbortSignal){
     signal?.throwIfAborted()
@@ -154,10 +199,12 @@ export class Loop {
         await this.hook('WorktreeCreate',{worktree_path:workspace.path,backend:workspace.backend})
       }
       child=new Loop({...o,cwd:workspace?.path||this.session.cwd,depth:(o.depth||0)+1,agentName:i.name||type,addDir:isolated?[]:o.addDir,
+        permissions:o.permissions?{...o.permissions,additionalDirectories:[]}:undefined,
+        noSessionPersistence:type.startsWith('skill:')||o.noSessionPersistence,attachments:undefined,
         resume:undefined,continue:false,forkSession:false,readonly:o.readonly||['Explore','Plan'].includes(type),
         appendSystemPrompt:[o.appendSystemPrompt,labels.delegate,def.prompt].filter(Boolean).join('\n'),
         agentModel,agentTools,effort:def.effort??o.effort,autoCompactWindow:def.autoCompactWindow??o.autoCompactWindow,
-        provider:this.provider,billing:this.billing})
+        provider:this.provider,billing:this.billing},this)
       if(type==='fork')child.session.reset(structuredClone(this.session.messages))
       const result=await child.turn(i.prompt,signal)
       return {result,agent:child.o.agentName,worktree:workspace?.path,isolationBackend:workspace?.backend,kept:workspace?keep:undefined}
@@ -203,7 +250,7 @@ export class Loop {
       }
       this.check()
       this.emit('tool_use',{name,input,id:b.id})
-      const output=await this.tools.run(name,input,{signal:this.controller?.signal,delegate:(i:any)=>this.delegate(i)})
+      const output=await this.tools.run(name,input,{signal:this.controller?.signal,delegate:(i:any)=>this.delegate(i),skill:(i:any)=>this.skill(i.skill,i.args)})
       await this.hook('PostToolUse',{...data(),tool_response:output})
       await this.log('tool',{tool:name,details:input,content:output})
       return finish(JSON.stringify(output),output?.code!=null&&output.code!==0||!!output?.timedOut)
@@ -229,21 +276,28 @@ export class Loop {
     this.pending=undefined
     if(p&&now-p.at<=requeueWindow)return p.prompt
   }
-  async turn(prompt:string,signal?:AbortSignal){
+  async turn(prompt:string,signal?:AbortSignal,attachments:any[]=this.o.attachments??[]){
     if(signal?.aborted)signal.throwIfAborted()
     await this.start()
     signal?.throwIfAborted()
     const s=this.session,o=this.o,c=new Compactor(),ctx:any={}
     const slash=prompt.match(/^\/(\S+)(?:\s+([\s\S]*))?$/)
-    if(slash&&(!o.agentTools||o.agentTools.includes('Skill'))&&o.skills.has(slash[1]))prompt=loadSkill(o.skills,slash[1],slash[2])
+    const matched=slash&&(!o.agentTools||o.agentTools.includes('Skill'))&&o.skills.get(slash[1])
+    if(matched&&matched.context!=='fork')prompt=loadSkill(o.skills,slash![1],slash![2])
     const controller=this.controller=new AbortController()
     const abort=()=>controller.abort()
     signal?.addEventListener('abort',abort,{once:true})
     let fresh=true
     try{
-      await this.hook('UserPromptSubmit',{prompt})
+      await this.hook('UserPromptSubmit',{prompt,attachments:attachmentMetadata(attachments)})
       await this.log('prompt',{user:prompt})
       s.append({role:'user',content:[text(prompt)]})
+      if(matched?.context==='fork'){
+        const result=await this.skill(slash![1],slash![2])
+        s.append({role:'assistant',content:[text(result)]})
+        await this.hook('Stop',{last_assistant_message:result})
+        return result
+      }
       const W=o.effectiveWindow??((o.contextWindow||200000)-reserve(o.maxTokens||8192))
       for(let step=0;step<o.maxTurns;step++){
         this.turns++

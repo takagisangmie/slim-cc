@@ -12,6 +12,8 @@ export function bareEnv(cwd:string,env:NodeJS.ProcessEnv={}){
     PATH:barePath,...(win?{SystemRoot:'C:\\Windows',windir:'C:\\Windows',
     ComSpec:'C:\\Windows\\System32\\cmd.exe',PATHEXT:'.COM;.EXE;.BAT;.CMD'}:{TMPDIR:cwd}),
     TEMP:cwd,TMP:cwd,USERPROFILE:cwd,HOME:cwd,
+    CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP:env.CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP,
+    CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS:env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS,
     ANTHROPIC_BASE_URL:env.ANTHROPIC_BASE_URL,
     ANTHROPIC_API_KEY:env.ANTHROPIC_API_KEY,
     ANTHROPIC_MODEL:env.ANTHROPIC_MODEL,

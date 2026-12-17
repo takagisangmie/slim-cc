@@ -48,7 +48,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.348-slim.2')
+  assert.equal(meta('--version'),'2.1.351-slim.1')
   assert.match(meta('--help'),/--permission-mode/)
 })
 test('doctor runs with embedded Node, no project assets or user keys',()=>{
@@ -215,4 +215,40 @@ test('bare EXE session -w uses isolated dircopy, custom agent work and lifecycle
   assert.equal(JSON.parse(output.result.content).status,'completed')
   assert.equal(JSON.parse(output.result.content).result,'child done')
   assert.deepEqual(fs.readdirSync(portable),[filename])
+})
+
+test('bare executable recovers settings and runs a forked skill discovered in a trusted directory',async t=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'fork-')),extra=fs.mkdtempSync(path.join(temp,'trusted-'))
+  const dir=path.join(extra,'.claude/skills/summary')
+  fs.mkdirSync(dir,{recursive:true})
+  fs.writeFileSync(path.join(dir,'SKILL.md'),'---\ncontext: fork\nmodel: child\n---\nSummarize $ARGUMENTS')
+  const config=path.join(cwd,'settings.json')
+  fs.writeFileSync(config,'{broken')
+  fs.writeFileSync(config+'.bak',JSON.stringify({permissions:{additionalDirectories:[extra]}}))
+  const check=spawnSync(bin,['skills','--settings',config],{cwd,env:bareEnv(cwd,{CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP:'1'}),
+    windowsHide:true,encoding:'utf8',timeout:10000})
+  assert.equal(check.status,0,check.stderr)
+  assert.equal(JSON.parse(check.stdout)[0].name,'summary')
+  assert.equal(fs.readFileSync(config,'utf8'),fs.readFileSync(config+'.bak','utf8'))
+  const o=await mock(t,message(say('isolated result')))
+  const result=await runBinary(bin,cwd,environment(o),'/summary notes',JSON.parse(fs.readFileSync(config,'utf8')),()=>false,()=>{})
+  assert.equal(result.result,'isolated result')
+  assert.equal(o.requests.length,1)
+  assert.equal(o.requests[0].body.model,'child')
+  assert.match(JSON.stringify(o.requests[0].body.messages),/Summarize notes/)
+})
+test('bare executable keeps valid MCP tools and forwards interleaved notification data',async t=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'mcp-'))
+  const service=await mock(t,{json:{id:1,result:{}}},{json:{}},{events:[
+    {method:'notifications/message',params:{message:'server-online'}},
+    {id:3,result:{tools:[{name:'bad',inputSchema:null},{name:'good',inputSchema:{type:'object'}}]}}
+  ]})
+  const o=await mock(t,ok),events:any[]=[]
+  const result=await runBinary(bin,cwd,environment(o),'hello',{mcpServers:{local:{url:service.baseURL}}},()=>false,e=>events.push(e))
+  assert.equal(result.result,'done')
+  assert.ok(events.some(e=>e.type==='mcp_warning'))
+  assert.ok(events.some(e=>e.type==='mcp_notification'&&e.params.message==='server-online'))
+  assert.match(JSON.stringify(o.requests[0].body.messages),/server-online/)
+  assert.match(JSON.stringify(o.requests[0].body.system),/mcp__local__good/)
+  assert.doesNotMatch(JSON.stringify(o.requests[0].body.system),/mcp__local__bad/)
 })

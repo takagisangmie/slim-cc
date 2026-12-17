@@ -2,7 +2,7 @@ import path from 'node:path'
 import os from 'node:os'
 import fs from 'node:fs'
 import {randomUUID} from 'node:crypto'
-import {canonical,read} from './shared.ts'
+import {canonical,readConfig} from './shared.ts'
 import {protectKey} from './guardrails.ts'
 
 function authPath(cwd:string,global:boolean){
@@ -11,15 +11,9 @@ function authPath(cwd:string,global:boolean){
   return file
 }
 function credentials(file:string){
-  const raw=read(file)
-  if(!raw)return {}
-  try{
-    const data=JSON.parse(raw)
-    if(!data||Array.isArray(data)||typeof data!=='object')throw Error()
-    for(const field of ['provider','baseURL','apiKey','model'])if(field in data&&typeof data[field]!=='string')throw Error()
-    protectKey(data.apiKey)
-    return data
-  }catch{throw Error('Invalid authentication file: '+file)}
+  const data=readConfig(file,true,obj=>['provider','baseURL','apiKey','model'].every(k=>!(k in obj)||typeof obj[k]==='string'))
+  protectKey(data.apiKey)
+  return data
 }
 function endpoint(value?:string){
   if(!value)return

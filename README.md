@@ -1,13 +1,13 @@
 # slim-cc
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) | [Simplified Chinese](README.zh-CN.md)
 
-**`slim-cc` (`2.1.348-slim.2`)** is a zero-dependency, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.348`.
+**`slim-cc` (`2.1.351-slim.1`)** is a zero-dependency, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
 
-> Part of the `slim-*` clean-room coding agent family:
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.348-slim.2`, 87–121 MiB — Node 24 SEA · Skills · Custom Subagents · Hooks · Worktree)
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.31-slim.2`, 8.3–23.6 MiB — Go + Windows Python 3.13.3/`rg` · Cascade · Swarm · `update_steps` · ACP)
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.177.4-slim.2`, 6.5–11.2 MiB — Go + Windows `rg` · 42× smaller · Responses/Chat/Messages · `apply_patch`)
+> Part of the `slim-*` clean-room coding agent family
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.1` · Node 24 SEA · Skills · Custom Subagents · Hooks · Worktree)
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.1` · Go + Windows Python 3.13.3/`rg` · Cascade · Swarm · `update_steps` · ACP)
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.1` · Go + Windows `rg` · 42× smaller · Responses/Chat/Messages · `apply_patch`)
 
 ---
 
@@ -15,31 +15,41 @@
 
 - **Direct API Key Access (Dual Protocol)**
   - **Anthropic Messages API** (`/v1/messages`, `x-api-key`) and **OpenAI Chat Completions API** (`/v1/chat/completions`, `Authorization: Bearer` — works out of the box with OpenAI, DeepSeek, OpenRouter, Ollama, and vLLM).
-  - Precedence: CLI flags (`--provider`, `--api-key`, `--base-url`, `--model`) → Environment variables (`ANTHROPIC_*`, `OPENAI_*`, `DEEPSEEK_API_KEY`, `CLAUDE_PROVIDER`) → Persisted profiles (`auth login [--global]` / `/login` / `/config`).
+  - Settings are applied in descending order of priority, from CLI flags (`--provider`, `--api-key`, `--base-url`, `--model`) to environment variables (`ANTHROPIC_*`, `OPENAI_*`, `DEEPSEEK_API_KEY`, `CLAUDE_PROVIDER`) to saved profiles (`auth login [--global]` / `/login` / `/config`).
   - Dynamic secret redaction across CLI output, streams, logs, hooks, and telemetry.
 - **Single-File Cross-Platform Executable**
   - Node 24 SEA bundles all 20 TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
-  - On **Linux and macOS**, the `Bash` tool uses `/bin/bash` (falling back to `/bin/sh`) and cleans up process groups via `-pid`; `PowerShell` requires `pwsh`.
-  - On **Windows**, the `PowerShell` tool falls back `pwsh` → built-in Windows PowerShell 5.1 (UTF-8) → `cmd.exe`; `Bash` requires a compatible Git Bash installation.
+  - On **Linux and macOS**, the `Bash` tool uses `/bin/bash` (falling back to `/bin/sh`) and cleans up process groups via `-pid`. `PowerShell` requires `pwsh`.
+  - On **Windows**, the `PowerShell` tool falls back `pwsh` → built-in Windows PowerShell 5.1 (UTF-8) → `cmd.exe`. `Bash` requires a compatible Git Bash installation.
   - Worktree isolation automatically falls back to a filtered directory copy (`dircopy`) when Git is unavailable.
-- **Full Agent Harness (`2.1.348` feature alignment)**
-  - **Agent Skills**: progressive discovery from `.claude/skills/*/SKILL.md`, `~/.claude/skills/*/SKILL.md`, and `.claude/commands/*.md`, on-demand `Skill` tool and `/<skill>` invocation with `${CLAUDE_SKILL_DIR}` and `$ARGUMENTS`.
-  - **File-based Custom Subagents**: `.claude/agents/*.md`, `~/.claude/agents/*.md`, and `--agents JSON` supporting `tools`, `model`, `effort`, `isolation: "worktree"`, `background: true`, and independent `autoCompactWindow`.
+- **Full Agent Harness (`2.1.351` feature alignment)**
+  - **Agent skills** are discovered progressively from `.claude/skills/*/SKILL.md`, `~/.claude/skills/*/SKILL.md`, and `.claude/commands/*.md`, on-demand `Skill` tool and `/<skill>` invocation with `${CLAUDE_SKILL_DIR}` and `$ARGUMENTS`.
+  - **Custom subagents** in `.claude/agents/*.md`, `~/.claude/agents/*.md`, and `--agents JSON` support `tools`, `model`, `effort`, `isolation: "worktree"`, `background: true`, and independent `autoCompactWindow`.
   - **Session `--worktree` / `-w`** with `head`/`fresh` baseRef, **Extended Hooks** (`PreToolUse`, `PostToolUse`, `PostToolBatch`, `UserPromptSubmit`, `WorktreeCreate`, `WorktreeRemove`, `PreModelSwitch`, `ConfigChange`, `Stop`, plus **HTTP Hooks** and `CLAUDE_EFFORT`), **MCP** (stdio & Streamable HTTP), **Plan Mode**, **Two-level `stale_read`**, and **Compaction Circuit Breakers**.
 
 ---
+
+## Agent updates in 2.1.351-slim.1
+
+- A session shares **64 concurrent background subagents** across all levels, or **32** on hosts with 4 GiB of memory or less. Set `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` to a positive integer to override the default. An excess request fails immediately. A subagent can use `TaskStop` with the task ID it received when it started a background agent.
+- A skill with `context: fork` runs in a separate conversation. Both `/skill-name args` and the `Skill` tool return the child’s final answer. The child inherits the parent’s permission restrictions. Use `--add-dir PATH` or `permissions.additionalDirectories` to discover skills and agents in additional trusted projects.
+- MCP skips individual malformed tool definitions and reports `mcp_warning`. Notifications from stdio, HTTP response streams and the server’s SSE endpoint appear as `mcp_notification` events. The next model request receives queued notifications as untrusted data. Set `"subscribe": false` on an HTTP server to disable its separate GET stream.
+- With `--input-format stream-json`, a user frame or its message can include `"attachments":[{"type":"image","path":"preview.png"}]`. The `UserPromptSubmit` hook receives file or image metadata without embedded bytes.
+- Bash permission matching ignores literal text in quoted `cat` heredocs. Output redirections, following commands, interpreter input and unquoted expansions still receive review.
+
+To recover corrupted JSON, set `CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP=1` before launch. A valid adjacent `.bak` file can restore a settings file passed to `--settings`, `.clone/mcp.json`, or a workspace or user authentication file. For example, `.clone/auth.json.bak` can restore `.clone/auth.json`. Recovery leaves the backup in place. Protect authentication backups like the original credentials.
 
 ## Quick Start
 
 Download the binary for your platform together with `SHA256SUMS.txt` from [GitHub Releases](https://github.com/takagisangmie/slim-cc/releases).
 
-| Platform | CPU | Release Asset | Size (`v2.1.348-slim.2`) |
-|---|---|---|---:|
-| Windows | x64 | `slim-cc-windows-amd64.exe` | 86.95 MiB |
-| macOS | Apple Silicon | `slim-cc-darwin-arm64` | 116.30 MiB |
-| macOS | Intel | `slim-cc-darwin-amd64` | 120.21 MiB |
-| Linux | x64 | `slim-cc-linux-amd64` | 121.19 MiB |
-| Linux | ARM64 | `slim-cc-linux-arm64` | 117.88 MiB |
+| Platform | CPU | Release Asset |
+|---|---|---|
+| Windows | x64 | `slim-cc-windows-amd64.exe` |
+| macOS | Apple Silicon | `slim-cc-darwin-arm64` |
+| macOS | Intel | `slim-cc-darwin-amd64` |
+| Linux | x64 | `slim-cc-linux-amd64` |
+| Linux | ARM64 | `slim-cc-linux-arm64` |
 
 ### macOS and Linux
 
@@ -88,7 +98,7 @@ slim-cc -w -p "Refactor module X in an isolated worktree"
 slim-cc
 ```
 
-`auth login` writes `.clone/auth.json` (workspace) or `~/.claude-clone/auth.json` (`--global`). Unix enforces mode `0600`; Windows relies on user directory ACLs. Use `auth logout` with the same scope to remove saved credentials.
+`auth login` writes `.clone/auth.json` (workspace) or `~/.claude-clone/auth.json` (`--global`). Unix enforces mode `0600`. Windows relies on user directory ACLs. Use `auth logout` with the same scope to remove saved credentials.
 
 ---
 
@@ -98,7 +108,7 @@ Build on the target OS with native **Node.js 24.18.0+** (zero `npm install`):
 
 | Build Host | Build-Time Tools |
 |---|---|
-| Windows x64 | Python 3 standard library (`scripts/sea-resource.py`; override via `PYTHON`) |
+| Windows x64 | Python 3 standard library (`scripts/sea-resource.py`, override via `PYTHON`) |
 | Linux x64 / ARM64 | `postject` on PATH or `npx --yes postject@1.0.0-alpha.6` |
 | macOS Intel / Apple Silicon | `postject` + `codesign` |
 
@@ -114,5 +124,5 @@ Use `node scripts/build-sea.mjs --out PATH` to write only to a custom path. [Git
 
 ## Versioning & Disclaimer
 
-- **Versioning**: `<upstream-version>-slim.<patch>` (e.g., `2.1.348-slim.2` tracks upstream `2.1.348`).
-- **Disclaimer**: Independent clean-room implementation for research and local API-key usage. **Not affiliated with, endorsed by, or sponsored by Anthropic.** No proprietary binaries, source code, or prompts from any commercial product are included. Licensed under [MIT](LICENSE); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.1` tracks upstream `2.1.351`).
+- **Disclaimer**. This is an independent clean-room implementation for research and local API-key usage. **Not affiliated with, endorsed by, or sponsored by Anthropic.** No proprietary binaries, source code, or prompts from any commercial product are included. Licensed under [MIT](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

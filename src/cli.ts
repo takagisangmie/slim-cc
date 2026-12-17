@@ -1,19 +1,18 @@
 #!/usr/bin/env node
-import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {createInterface} from 'node:readline/promises'
 import {resolveAuth,status,saveAuth,logout} from './core/auth.ts'
-import {discoverAgents,discoverSkills,skillList} from './core/skills.ts'
+import {discoverAgents,discoverSkills,skillList,extraDirectories} from './core/skills.ts'
 import {createProvider} from './providers/index.ts'
 import {Hooks} from './core/hooks.ts'
 import {Loop} from './core/loop.ts'
 import {modes} from './core/permissions.ts'
 import {redact,protectKey,safeJSON} from './core/guardrails.ts'
-import {read,save,tokens} from './core/shared.ts'
+import {readConfig,save,tokens} from './core/shared.ts'
 import {agents,worktree} from './tools/tasks.ts'
 
-const version='2.1.348-slim.2'
+const version='2.1.351-slim.1'
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai --api-key KEY --base-url URL --model NAME',
@@ -29,7 +28,7 @@ const print=(v:any)=>console.log(typeof v==='string'?redact(v):safeJSON(v))
 const local=path.resolve('.clone','mcp.json')
 function mcp(args:string[]){
   const [command,name,cmd,...argv]=args
-  const servers=JSON.parse(read(local)||'{}')
+  const servers=readConfig(local)
   if(command==='list')return print(Object.keys(servers))
   if(!name||!/^[a-zA-Z0-9_-]+$/.test(name)||name.includes('__'))throw Error('Expected MCP server name')
   if(command==='add'&&cmd)servers[name]=/^https?:/.test(cmd)?{url:cmd}:{command:cmd,args:argv}
@@ -55,7 +54,7 @@ function parse(argv:string[]){
     const v=argv.shift()
     if(v===undefined)throw Error('Value required for '+arg)
     if(key==='apiKey')protectKey(v)
-    if(key==='settings')settings=JSON.parse(v.trim().startsWith('{')?v:fs.readFileSync(v,'utf8'))
+    if(key==='settings')settings=v.trim().startsWith('{')?JSON.parse(v):readConfig(v,false)
     else if(key==='baseUrl')opts.baseURL=v
     else if(key==='agents')opts.agents=JSON.parse(v)
     else if(key==='addDir')(opts.addDir??=[]).push(v)
@@ -66,7 +65,7 @@ function parse(argv:string[]){
     }else if(['provider','apiKey','effort','model','mode','systemPrompt','appendSystemPrompt','resume','inputFormat','outputFormat'].includes(key))opts[key]=v
     else throw Error('Unknown option '+arg)
   }
-  const o:any={inputFormat:'text',outputFormat:'text',mcpServers:JSON.parse(read(local)||'{}'),...settings,...opts}
+  const o:any={inputFormat:'text',outputFormat:'text',mcpServers:readConfig(local),...settings,...opts}
   if(!['text','stream-json'].includes(o.inputFormat)||!['text','json','stream-json'].includes(o.outputFormat))throw Error('Invalid format')
   return {o,prompt:words.join(' ')}
 }
@@ -76,8 +75,9 @@ async function main(args:string[]){
   if(['--help','-h'].includes(args[0]))return print(help)
   const {o,prompt}=parse(args)
   const cwd=process.cwd()
-  if(!o.print&&prompt==='agents')return print([...new Set([...agents,...discoverAgents(cwd,o.agents).keys()])])
-  if(!o.print&&prompt==='skills')return print(skillList(discoverSkills(cwd)))
+  const extra=extraDirectories(cwd,o)
+  if(!o.print&&prompt==='agents')return print([...new Set([...agents,...discoverAgents(cwd,o.agents,extra).keys()])])
+  if(!o.print&&prompt==='skills')return print(skillList(discoverSkills(cwd,extra)))
   if(!o.print&&prompt.startsWith('auth ')){
     const cmd=prompt.slice(5)
     const notify=()=>new Hooks(o.hooks,{cwd,id:randomUUID()},o.effort||process.env.CLAUDE_EFFORT).fire('ConfigChange',
@@ -97,7 +97,11 @@ async function main(args:string[]){
   const stream=o.outputFormat==='stream-json'
   if(stream)o.emit=print
   const workspace=o.worktreeName===undefined?undefined:worktree(cwd,path.join(cwd,'.clone'),{name:o.worktreeName,baseRef:o.worktree?.baseRef})
-  if(workspace)o.cwd=workspace.path
+  if(workspace){
+    o.cwd=workspace.path
+    o.addDir=extra
+    if(o.permissions)o.permissions={...o.permissions,additionalDirectories:[]}
+  }
   let loop:Loop|undefined
   try{
     loop=new Loop(o)
@@ -122,10 +126,10 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
   const s=loop.session
   const interrupt=()=>loop.interrupt()
   process.on('SIGINT',interrupt)
-  async function run(p:string){
+  async function run(p:string,attachments?:any[]){
     const now=Date.now(),before=loop.turns
     let result='',is_error=false
-    try{result=await loop.turn(p)}catch(e:any){result=e.message;is_error=true;if(o.print)process.exitCode=1}
+    try{result=await loop.turn(p,undefined,attachments)}catch(e:any){result=e.message;is_error=true;if(o.print)process.exitCode=1}
     const record={type:'result',subtype:is_error?'error':'success',is_error,result,session_id:s.id,num_turns:loop.turns-before,
       duration_ms:Date.now()-now,total_cost_usd:loop.billing.cost,usage:loop.billing}
     if(o.outputFormat==='text')print(result)
@@ -157,8 +161,10 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
           print({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{session_id:s.id,model:loop.provider.model}}})
         }else if(frame.type==='user'){
           const value=frame.message?.content??frame.content
-          const p=Array.isArray(value)?value.map(b=>b.text).join('\n'):value
-          queue=queue.then(()=>run(p))
+          const blocks=Array.isArray(value)?value:[]
+          const p=Array.isArray(value)?blocks.filter(b=>typeof b?.text==='string').map(b=>b.text).join('\n'):value
+          const attachments=frame.attachments??frame.message?.attachments??blocks.filter(b=>['file','image'].includes(b?.type))
+          queue=queue.then(()=>run(p,attachments))
         }
       }
       ended=true

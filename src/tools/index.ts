@@ -1,5 +1,4 @@
 import {template,type Schema} from '../core/shared.ts'
-import {loadSkill} from '../core/skills.ts'
 import {MCP} from '../core/mcp.ts'
 import {fileTool,search} from './files.ts'
 import {Jobs} from './shell.ts'
@@ -36,19 +35,28 @@ export class Tools {
   graph=new TaskGraph()
   s:any
   o:any
-  constructor(session:any,opts:any){
+  onMCP?:(event:any)=>void
+  constructor(session:any,opts:any,onMCP?:(event:any)=>void){
+    this.onMCP=onMCP
     this.s=session;this.o=opts
     if(opts.agentTools)this.all=this.all.filter(t=>opts.agentTools.includes(t.name))
   }
   async connect(){
     for(const [name,c] of Object.entries(this.o.mcpServers||{})){
       if(this.o.agentTools&&!this.o.agentTools.some((tool:string)=>tool.startsWith('mcp__'+name+'__')))continue
-      const client=new MCP(c,this.s.cwd)
+      const client=new MCP(c,this.s.cwd,this.onMCP)
       this.clients.set(name,client)
       this.all.push(...(await client.list(name)).filter(t=>!this.o.agentTools||this.o.agentTools.includes(t.name)))
     }
   }
-  pool(){return this.all.filter(t=>!t.isDeferred||this.o.agentTools||this.s.discoveredTools.has(t.name))}
+  pool(){
+    const pool=this.all.filter(t=>!t.isDeferred||this.o.agentTools||this.s.discoveredTools.has(t.name))
+    // Nested agents can cancel their own delegates even without ToolSearch.
+    if(this.o.depth&&[...this.jobs.active.values()].some(job=>job.controller)&&!pool.some(t=>t.name==='TaskStop')){
+      pool.push(schemas.find(t=>t.name==='TaskStop')!)
+    }
+    return pool
+  }
   discover(i:any){
     const q=i.query.toLowerCase()
     const list=this.all.filter(t=>q.startsWith('select:')?q.slice(7).split(',').map(x=>x.trim()).includes(t.name.toLowerCase()):
@@ -76,9 +84,11 @@ export class Tools {
       case 'AskUserQuestion':
         if(!o.ask)throw Error('No interactive user')
         return {answer:await o.ask(i.question||JSON.stringify(i.questions))}
-      case 'Skill':return {skill:i.skill,content:loadSkill(o.skills,i.skill,i.args)}
+      case 'Skill':return {skill:i.skill,content:await ctx.skill(i)}
       case 'TaskOutput':return this.jobs.output(i.task_id,i.block,i.timeout)
-      case 'TaskStop':return this.jobs.stop(i.task_id)
+      case 'TaskStop':
+        if(o.agentTools&&!o.agentTools.includes('TaskStop')&&!this.jobs.active.get(i.task_id)?.controller)throw Error('Not an owned background agent')
+        return this.jobs.stop(i.task_id)
       case 'TaskGet':if(this.jobs.completed.has(i.taskId))return this.jobs.completed.get(i.taskId)
         if(this.jobs.active.has(i.taskId))return {status:'running'}
         break

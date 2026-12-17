@@ -5,18 +5,34 @@ import {target} from '../tools/files.ts'
 
 export const modes=['default','acceptEdits','plan','auto','dontAsk','bypassPermissions']
 export const readOnly=new Set(['Read','Glob','Grep','Skill','TaskOutput','TaskGet','TaskList','ToolSearch'])
+// Strip only the literal body consumed by cat. Preserve output redirects,
+// surrounding commands and all interpreter, pipeline and unquoted input.
+export function bashPolicyCommand(command:string){
+  if(!command.includes('<<'))return command
+  const lines=command.split(/\r?\n/)
+  const header=lines[0].match(/^[ \t]*((?:\/(?:usr\/)?bin\/)?cat)([ \t]*(?:>>?[ \t]*[\w./-]+)?)[ \t]*<<(-?)[ \t]*(['"])([\w.-]+)\4[ \t]*(>>?[ \t]*[\w./-]+)?[ \t]*$/)
+  if(!header)return command
+  const end=lines.findIndex((line,i)=>i>0&&(header[3]?line.replace(/^\t+/,''):line)===header[5])
+  if(end<0)return command
+  const tail=lines.slice(end+1).join('\n')
+  const head=header[2].trim()||header[6]?lines[0]:header[1]
+  return head+(tail.trim()?'\n'+tail:'')
+}
 export function permission(name:string,input:any,o:any){
   const p=o.permissions||o,mode=o.mode||'default',shell=['Bash','PowerShell'].includes(name)
   const write=['Write','Edit'].includes(name),file=write||['Read','Glob','Grep'].includes(name)
-  const guard=classify(name,input)
+  const raw=String(input.command||input.url||'')
+  const policyArg=name==='Bash'?bashPolicyCommand(raw):raw
+  const original=classify(name,input)
+  const guard=original.hard||policyArg===raw?original:classify(name,{...input,command:policyArg})
   const decision=(action:string,reason:string)=>({action,reason})
   const deny=(r:string)=>decision('deny',r)
   const ask=(r:string)=>decision(mode==='dontAsk'?'deny':'ask',r)
   if(guard.hard)return deny(guard.category)
-  const arg=file?target(o.cwd,input):String(input.command||input.url||'')
+  const arg=file?target(o.cwd,input):policyArg
   if(file){
     if(!(o.roots||[o.cwd]).some((r:string)=>inside(r,arg)))return deny('outside working directories')
-    if(/(?:^|[\\/])(?:\.claude-clone|\.clone)[\\/]auth\.json$/i.test(arg))return deny('private authentication state')
+    if(/(?:^|[\\/])(?:\.claude-clone|\.clone)[\\/]auth\.json(?:\.bak)?$/i.test(arg))return deny('private authentication state')
     if(inside(path.join(o.cwd,'.clone'),arg)&&!(name==='Read'&&inside(path.join(o.cwd,'.clone',o.sessionId||'','tool-results'),arg)))return deny('private session state')
   }
   if(shell&&/(?:\.clone|\.claude-clone)[\\/]auth\.json/i.test(arg))return deny('private authentication state')
@@ -37,7 +53,7 @@ export function permission(name:string,input:any,o:any){
     if(!o.mxcRunner)return deny('mxc runner unavailable')
   }
   if((mode==='plan'||o.readonly)&&!readOnly.has(name)&&!['ExitPlanMode','AskUserQuestion','EnterPlanMode'].includes(name))return deny('read-only mode')
-  function match(entries:any=[]){
+  function match(entries:any=[],allow=false){
     return entries.some((r:any)=>{
       if((p.allowManagedPermissionRulesOnly||o.allowManagedPermissionRulesOnly)&&!['managed','policySettings'].includes(r.source))return false
       const rule=typeof r==='string'?r:r.rule||r.toolName
@@ -45,15 +61,18 @@ export function permission(name:string,input:any,o:any){
       if(tool!==name&&tool!=='*')return false
       const glob=pattern||r.ruleContent
       if(!glob)return true
-      if(glob.endsWith(':*'))return arg===glob.slice(0,-2)||arg.startsWith(glob.slice(0,-2)+' ')
-      return path.matchesGlob(arg,glob)||file&&path.matchesGlob(path.relative(o.cwd,arg),glob)
+      const candidates=!allow&&name==='Bash'&&arg.includes('\n')?[arg,...arg.split('\n').map(line=>line.trim())]:[arg]
+      if(!allow&&arg!==raw&&name==='Bash')candidates.push(raw.slice(0,raw.indexOf('\n')).trim())
+      return candidates.some(value=>glob.endsWith(':*')?
+        value===glob.slice(0,-2)||value.startsWith(glob.slice(0,-2)+' '):
+        path.matchesGlob(value,glob)||file&&path.matchesGlob(path.relative(o.cwd,value),glob))
     })
   }
   if(match(p.alwaysDenyRules||p.deny))return deny('deny rule')
   if(match(p.alwaysAskRules||p.ask))return ask('ask rule')
   if(guard.block)return ask(guard.category)
   if(shell&&analyzeShell(arg).review)return ask('shell syntax requires review')
-  if(match(p.alwaysAllowRules||p.allow))return decision('allow','allow rule')
+  if(match(p.alwaysAllowRules||p.allow,true))return decision('allow','allow rule')
   if(name==='ExitPlanMode')return ask('approve plan')
   if(mode==='bypassPermissions'||readOnly.has(name)||/^(?:Task|TodoWrite|EnterPlanMode|AskUserQuestion|SendMessage)/.test(name))return decision('allow',mode)
   if(write&&['acceptEdits','auto'].includes(mode))return decision('allow',mode)
