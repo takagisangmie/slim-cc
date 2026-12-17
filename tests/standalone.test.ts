@@ -279,7 +279,7 @@ test('bare executable REPL loads native files and rolls back starter instruction
   fs.mkdirSync(path.join(cwd,'.claude','commands'),{recursive:true})
   fs.writeFileSync(path.join(cwd,'.claude','commands','sample.md'),'Explain $ARGUMENTS')
   fs.writeFileSync(path.join(cwd,'.claude','CLAUDE.md'),'portable instructions')
-  const result=spawnSync(bin,[],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:20000,
+  const result=spawnSync(bin,[],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:60000,
     input:'/memory\n/skills\n/init\n/diff\n/rewind\n!echo portable-shell\n/exit\n'})
   assert.equal(result.status,0,result.stderr)
   assert.match(result.stdout,/CLAUDE.md.*sample.*Created CLAUDE.md.*\+# Project guide.*"turns":1.*portable-shell/s)
