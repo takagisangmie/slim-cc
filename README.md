@@ -2,12 +2,12 @@
 
 [English](README.md) | [Simplified Chinese](README.zh-CN.md)
 
-**`slim-cc` (`2.1.351-slim.1`)** is a zero-dependency, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
+**`slim-cc` (`2.1.351-slim.2`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
 
 > Part of the `slim-*` clean-room coding agent family
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.1` · Node 24 SEA · Skills · Custom Subagents · Hooks · Worktree)
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.1` · Go + Windows Python 3.13.3/`rg` · Cascade · Swarm · `update_steps` · ACP)
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.1` · Go + Windows `rg` · 42× smaller · Responses/Chat/Messages · `apply_patch`)
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.2` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.2` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.1` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
 
 ---
 
@@ -16,9 +16,9 @@
 - **Direct API Key Access (Dual Protocol)**
   - **Anthropic Messages API** (`/v1/messages`, `x-api-key`) and **OpenAI Chat Completions API** (`/v1/chat/completions`, `Authorization: Bearer` — works out of the box with OpenAI, DeepSeek, OpenRouter, Ollama, and vLLM).
   - Settings are applied in descending order of priority, from CLI flags (`--provider`, `--api-key`, `--base-url`, `--model`) to environment variables (`ANTHROPIC_*`, `OPENAI_*`, `DEEPSEEK_API_KEY`, `CLAUDE_PROVIDER`) to saved profiles (`auth login [--global]` / `/login` / `/config`).
-  - Dynamic secret redaction across CLI output, streams, logs, hooks, and telemetry.
+  - Dynamic secret redaction across CLI output, streams, logs, and hooks. **Zero telemetry**: all OTLP/telemetry export code is removed and no data is ever sent to vendor servers.
 - **Single-File Cross-Platform Executable**
-  - Node 24 SEA bundles all 20 TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
+  - Node 24 SEA bundles all 19 TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
   - On **Linux and macOS**, the `Bash` tool uses `/bin/bash` (falling back to `/bin/sh`) and cleans up process groups via `-pid`. `PowerShell` requires `pwsh`.
   - On **Windows**, the `PowerShell` tool falls back `pwsh` → built-in Windows PowerShell 5.1 (UTF-8) → `cmd.exe`. `Bash` requires a compatible Git Bash installation.
   - Worktree isolation automatically falls back to a filtered directory copy (`dircopy`) when Git is unavailable.

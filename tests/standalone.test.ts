@@ -48,7 +48,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.351-slim.1')
+  assert.equal(meta('--version'),'2.1.351-slim.2')
   assert.match(meta('--help'),/--permission-mode/)
 })
 test('doctor runs with embedded Node, no project assets or user keys',()=>{

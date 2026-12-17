@@ -12,7 +12,7 @@ import {redact,protectKey,safeJSON} from './core/guardrails.ts'
 import {readConfig,save,tokens} from './core/shared.ts'
 import {agents,worktree} from './tools/tasks.ts'
 
-const version='2.1.351-slim.1'
+const version='2.1.351-slim.2'
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai --api-key KEY --base-url URL --model NAME',

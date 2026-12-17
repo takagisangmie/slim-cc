@@ -13,7 +13,6 @@ import {Session} from '../src/core/session.ts'
 import {assemble,breakpoint} from '../src/core/prompt-assembler.ts'
 import {permission,modes} from '../src/core/permissions.ts'
 import {classify,analyzeShell,rules,redact} from '../src/core/guardrails.ts'
-import {logging,truth,Telemetry} from '../src/core/telemetry.ts'
 import {MCP,mcpLimit} from '../src/core/mcp.ts'
 import {fileTool,search} from '../src/tools/files.ts'
 import {Jobs,limits,resolveShell} from '../src/tools/shell.ts'
@@ -317,28 +316,21 @@ test('turn and cost brakes stop further requests, interruption window is 10000ms
   l.pending={prompt:'expired',at:0}
   assert.equal(l.requeue(10001),undefined)
 })
-test('telemetry precedence, exact truth set and assistant inheritance',async()=>{
-  const env:any={CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'on',DISABLE_TELEMETRY:'yes',DO_NOT_TRACK:'true'}
-  for(const k of Object.keys(env)){assert.equal(logging(env).disabled,k);delete env[k]}
-  assert.ok(['1','true','on','YES'].every(truth))
-  assert.ok(!['0','enabled',' true','2'].some(truth))
-  assert.equal(logging({OTEL_LOG_USER_PROMPTS:'yes'}).assistant,true)
-  assert.equal(logging({OTEL_LOG_USER_PROMPTS:'yes',OTEL_LOG_ASSISTANT_RESPONSES:'false'}).assistant,false)
-  const log=new Telemetry({},{})
-  await log.log('a',{user:'user',assistant:'assistant',system:'hidden',details:{},content:'hidden',raw:{}})
-  assert.equal(log.events[0].user,'<REDACTED>')
-  assert.equal(log.events[0].assistant,'<REDACTED>')
-  for(const k of ['details','system','raw','content'])assert.ok(!(k in log.events[0]))
-})
-test('telemetry raw file, inline and actual OTLP JSON export',async t=>{
-  const dir=tmp(t),file=path.join(dir,'raw.jsonl'),output=path.join(dir,'logs.jsonl')
-  const o=await mock(t,{json:{}})
-  const log=new Telemetry({file:output,otlp:o.baseURL},{OTEL_LOG_RAW_API_BODIES:'file:'+file,OTEL_LOG_SYSTEM_PROMPTS:'1',OTEL_LOG_TOOL_CONTENT:'on',OTEL_LOG_TOOL_DETAILS:'true'})
-  await log.log('test',{raw:{value:1},system:'x',content:'y',details:{id:1}})
-  assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).value,1)
-  assert.equal(JSON.parse(fs.readFileSync(output,'utf8')).content,'y')
-  assert.equal(o.requests[0].body.resourceLogs.length,1)
-  assert.equal(logging({OTEL_LOG_RAW_API_BODIES:'inline'}).raw,'inline')
+test('zero telemetry: no telemetry module or OTLP export exists and OTEL env never triggers outbound calls',async t=>{
+  assert.equal(fs.existsSync(path.resolve('src/core/telemetry.ts')),false)
+  const otlp=await mock(t,{json:{}})
+  const llm=await mock(t,{json:message(say('clean'))})
+  const cwd=tmp(t)
+  const l=loop(t,{cwd,baseURL:llm.baseURL,apiKey:'local-key',telemetry:{otlp:otlp.baseURL}})
+  const prev=process.env.OTEL_EXPORTER_OTLP_ENDPOINT
+  process.env.OTEL_EXPORTER_OTLP_ENDPOINT=otlp.baseURL
+  try{
+    assert.equal(await l.turn('hello'),'clean')
+    assert.equal(otlp.requests.length,0)
+  }finally{
+    if(prev===undefined)delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT
+    else process.env.OTEL_EXPORTER_OTLP_ENDPOINT=prev
+  }
 })
 test('real stdio MCP initializes, discovers, calls and limits tokens',async t=>{
   const cwd=tmp(t)
