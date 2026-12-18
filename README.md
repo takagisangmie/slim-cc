@@ -2,12 +2,12 @@
 
 [English](README.md) | [Simplified Chinese](README.zh-CN.md)
 
-**`slim-cc` (`2.1.351-slim.5`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
+**`slim-cc` (`2.1.351-slim.6`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
 
 > Part of the `slim-*` clean-room coding agent family
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.5` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
-> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.5` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
-> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.4` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.6` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
+> - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.6` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
+> - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.5` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
 
 ---
 
@@ -18,7 +18,7 @@
   - Settings are applied in descending order of priority, from CLI flags (`--provider`, `--api-key`, `--base-url`, `--model`) to environment variables (`ANTHROPIC_*`, `OPENAI_*`, `DEEPSEEK_API_KEY`, `CLAUDE_PROVIDER`) to saved profiles (`auth login [--global]` / `/login` / `/config`).
   - Dynamic secret redaction across CLI output, streams, logs, and hooks. **Zero telemetry**: all OTLP/telemetry export code is removed and no data is ever sent to vendor servers.
 - **Single-File Cross-Platform Executable**
-  - Node 24 SEA bundles all 25 TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
+  - Node 24 SEA bundles all 26 TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
   - On **Linux and macOS**, the `Bash` tool uses `/bin/bash` (falling back to `/bin/sh`) and cleans up process groups via `-pid`. `PowerShell` requires `pwsh`.
   - On **Windows**, the `PowerShell` tool falls back `pwsh` → built-in Windows PowerShell 5.1 (UTF-8) → `cmd.exe`. `Bash` requires a compatible Git Bash installation.
   - Worktree isolation automatically falls back to a filtered directory copy (`dircopy`) when Git is unavailable.
@@ -44,6 +44,14 @@ At startup the agent captures the directory, OS, shell, Git branch and short sta
 | `/cost`, `/mcp`, `/hooks`, `/agents`, `/skills` | Inspect token use, cache hit rate and estimated cost, or list available integrations. Prices depend on the provider. |
 | `/review changes` | Load a user or project `.claude/commands/review.md` and substitute `changes` for `$ARGUMENTS`. |
 
+### Terminal and session controls
+
+- Use `/help` for local commands and keys. Tab completes commands and project `@paths`. Paste multiple lines in a bracketed-paste terminal and press Enter once. Pipes still submit one line per turn. ↑ and ↓ navigate up to 200 entries and restore the draft. Login, configuration, approval and detected secret inputs stay out of this in-memory recall list.
+- Unknown slash commands stay local. Use `say /example` to submit the text. `/history` previews recent prompts. `/export notes.md` or `/export notes.json` creates a new redacted transcript of visible messages in the project. Review it before sharing.
+- Run `slim-cc sessions list` to find IDs, then `--continue` or `--resume ID`. Add `--fork-session` to branch, or use `/fork` and `/branches` in the REPL. The startup summary on stderr shows the restored model and mode, overrides and the need to Read files again. Explicit model and mode flags take precedence. Plan remains read-only until `/permissions default` or an approved `ExitPlanMode`. Elevated modes and temporary approvals require fresh consent.
+- At an approval prompt, choose `y` once, `s` for the same tool and exact input this session when offered, `e` to replace the JSON and review again, or `n reason` to return feedback. Repeated identical calls trigger warnings at 3 and 8 and stop after 12 without progress. Changing task results reset the count.
+- Use `/mcp resources [server]`, `/mcp read server URI` and `/mcp prompts [server]` to browse configured servers. A closed stdio channel fails pending requests immediately. The next call reconnects and refreshes tools without replaying the interrupted operation.
+
 Grep defaults to `files_with_matches`. Choose `output_mode` of `content` or `count`, set `type` to filter extensions, and use `-n` or `multiline` for line numbers or cross-line matches. Shell commands default to 120 seconds, capped at 600 seconds. Previews default to 30,000 characters, capped at 150,000. Use `TaskOutput` to poll background output or `TaskStop` to stop it. Oversized logs include a full file path.
 
 Tool hooks accept regular expression matchers on `PreToolUse`, `PostToolUse` and `PostToolUseFailure`. Exit code 2 blocks the action and returns stderr. JSON output can include `hookSpecificOutput` with `permissionDecision` (`allow`, `ask`, `deny`), `permissionDecisionReason`, `updatedInput` and `additionalContext`. Updated arguments pass schema and permission checks again.
@@ -55,7 +63,7 @@ Tool hooks accept regular expression matchers on `PreToolUse`, `PostToolUse` and
 - Use `--effort low|medium|high|max` or `CLAUDE_EFFORT` to request reasoning effort. When unspecified the client omits that field. For example, run `slim-cc -p --effort high --json-schema result.json "Summarize the tests"`. The schema can also be inline JSON. The client requests one correction if validation fails, then exits nonzero on a second failure. JSON output includes `structured_output`. The built-in validator covers objects, arrays, primitives, common bounds, patterns, enums, alternatives and local references. Unsupported keywords produce an error.
 - Interactive terminals color tool progress and diffs. Set `NO_COLOR` to disable coloring. Pipes and JSON output stay plain. Ctrl+C interrupts the active request or foreground command. Press Ctrl+C twice at an idle prompt or type `/exit` to quit.
 
-## Output limits and prompt caching in 2.1.351-slim.5
+## Output limits and prompt caching in 2.1.351-slim.6
 
 Both providers default to **32,768 output tokens** per model turn. Choose a positive integer within your model's output limit. The CLI flag `--max-tokens 20000` takes precedence over `CLAUDE_MAX_TOKENS`, followed by the `maxTokens` field in `--settings` (for example, `{"maxTokens":20000}`).
 
@@ -160,5 +168,5 @@ Use `node scripts/build-sea.mjs --out PATH` to write only to a custom path. [Git
 
 ## Versioning & Disclaimer
 
-- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.5` tracks upstream `2.1.351`).
+- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.6` tracks upstream `2.1.351`).
 - **Disclaimer**. This is an independent clean-room implementation for research and local API-key usage. **Not affiliated with, endorsed by, or sponsored by Anthropic.** No proprietary binaries, source code, or prompts from any commercial product are included. Licensed under [MIT](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -44,12 +44,25 @@ export class Tools {
     this.all=this.all.filter(t=>!['Bash','PowerShell'].includes(t.name)||this.jobs.shells.has(t.name))
     if(opts.agentTools)this.all=this.all.filter(t=>opts.agentTools.includes(t.name))
   }
-  async connect(){
-    for(const [name,c] of Object.entries(this.o.mcpServers||{})){
-      if(this.o.agentTools&&!this.o.agentTools.some((tool:string)=>tool.startsWith('mcp__'+name+'__')))continue
-      const client=new MCP(c,this.s.cwd,this.onMCP)
+  async client(name:string){
+    if(!Object.hasOwn(this.o.mcpServers||{},name))throw Error('Unknown MCP server '+name)
+    let client=this.clients.get(name)
+    if(!client){
+      client=new MCP(this.o.mcpServers[name],this.s.cwd,this.onMCP)
+      client.onTools=tools=>{
+        this.all=this.all.filter(t=>!t.name.startsWith('mcp__'+name+'__'))
+        this.all.push(...tools.filter(t=>!this.o.agentTools||this.o.agentTools.includes(t.name)))
+      }
       this.clients.set(name,client)
-      this.all.push(...(await client.list(name)).filter(t=>!this.o.agentTools||this.o.agentTools.includes(t.name)))
+    }
+    await client.list(name)
+    return client
+  }
+  async connect(){
+    for(const name of Object.keys(this.o.mcpServers||{})){
+      if(this.o.agentTools&&!this.o.agentTools.some((tool:string)=>tool.startsWith('mcp__'+name+'__')))continue
+      try{await this.client(name)}
+      catch(e:any){this.clients.get(name)?.warn(e.message)}
     }
   }
   pool(){
@@ -78,7 +91,11 @@ export class Tools {
           return o.mxcRunner(i,s.cwd)
         }
         return this.jobs.run(name,i,s,ctx.signal)
-      case 'ToolSearch':return this.discover(i)
+      case 'ToolSearch':
+        for(const [server,client] of this.clients){
+          if(!client.connected)try{await this.client(server)}catch(e:any){client.warn(e.message)}
+        }
+        return this.discover(i)
       case 'EnterPlanMode': if(o.mode!=='plan'){o.previousMode=o.mode;o.mode='plan'}return {mode:o.mode}
       case 'ExitPlanMode':
         if(o.mode!=='plan'||o.readonly)throw Error('Cannot exit plan mode')
@@ -106,7 +123,7 @@ export class Tools {
     }
     if(name.startsWith('mcp__')){
       const [,server,...rest]=name.split('__')
-      return this.clients.get(server)!.call(rest.join('__'),i)
+      return this.clients.get(server)!.call(rest.join('__'),i,validate)
     }
     return this.graph.run(name,i)
   }

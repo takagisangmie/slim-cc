@@ -38,6 +38,11 @@ export class MCP {
   session=''
   pending=new Map<number,Function>()
   server=''
+  connected=false
+  connecting?:Promise<Schema[]>
+  tools:Schema[]=[]
+  onTools?:(tools:Schema[])=>void
+  capabilities:any={}
   events:any[]=[]
   onEvent?:(event:any)=>void
   controller=new AbortController()
@@ -95,6 +100,7 @@ export class MCP {
     }catch(e:any){if(!signal.aborted)this.warn('Event stream stopped: '+redact(e.message))}
   }
   async rpc(method:string,params:any={},notify=false){
+    this.controller.signal.throwIfAborted()
     const id=++this.id
     const msg=JSON.stringify({jsonrpc:'2.0',...(notify?{}:{id}),method,params})
     let res:any
@@ -113,11 +119,22 @@ export class MCP {
       res=sse?await this.stream(response,id):await response.json()
     }else{
       if(!this.proc){
+        if(method!=='initialize')throw Error('MCP disconnected')
         const c=this.proc=spawn(this.config.command,this.config.args||[],{cwd:this.cwd,windowsHide:true,
           detached:process.platform!=='win32',env:{...childEnv(),...this.config.env},stdio:['pipe','pipe','ignore']})
-        const fail=()=>{for(const done of this.pending.values())done({error:{message:'MCP disconnected'}})}
-        c.on('error',fail);c.on('close',fail);c.stdin.on('error',fail)
-        createInterface({input:c.stdout}).on('line',line=>{
+        const fail=()=>{
+          // An old child's close event must not invalidate a replacement channel.
+          if(this.proc!==c)return
+          this.proc=undefined
+          this.connected=false
+          for(const done of this.pending.values())done({error:{message:'MCP disconnected. Request not replayed.'}})
+          killTree(c)
+          if(c.exitCode===null&&!c.signalCode)c.kill()
+        }
+        c.on('error',fail);c.on('exit',fail);c.on('close',fail);c.stdin.on('error',fail)
+        c.stdout.on('end',fail).on('close',fail).on('error',fail)
+        createInterface({input:c.stdout}).on('error',fail).on('line',line=>{
+          if(this.proc!==c)return
           try{const m=JSON.parse(line);if(!this.notification(m))this.pending.get(m.id)?.(m)}catch{this.warn('Invalid stdio message')}
         })
       }
@@ -134,31 +151,67 @@ export class MCP {
     if(res?.error||res?.id!==id)throw Error(res?.error?.message||'Invalid MCP response')
     return res.result
   }
-  async list(server:string){
+  async list(server=this.server){
+    this.controller.signal.throwIfAborted()
+    if(this.connected)return this.tools
+    if(this.connecting)return this.connecting
     this.server=server
-    await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'slim-cc',version:'2.1.351-slim.5'}})
-    await this.rpc('notifications/initialized',{},true)
-    const tools:Schema[]=[]
+    this.connecting=this.initialize()
+    try{return await this.connecting}
+    catch(e){if(this.proc){killTree(this.proc);this.proc=undefined}throw e}
+    finally{this.connecting=undefined}
+  }
+  async pages(field:string){
+    const items:any[]=[],seen=new Set()
     let cursor
     do{
-      const page=await this.rpc('tools/list',{cursor})
-      for(const [index,t] of page.tools.entries()){
+      const page=await this.rpc(field+'/list',{cursor})
+      if(!Array.isArray(page?.[field]))throw Error('Invalid MCP '+field+' list')
+      items.push(...page[field])
+      cursor=page.nextCursor
+      if(cursor&&(typeof cursor!=='string'||seen.has(cursor)||seen.size>=100))throw Error('Invalid MCP cursor')
+      seen.add(cursor)
+    }while(cursor)
+    return items
+  }
+  async initialize(){
+    const server=this.server
+    const init=await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'slim-cc',version:'2.1.351-slim.6'}})
+    this.capabilities=init?.capabilities||{}
+    await this.rpc('notifications/initialized',{},true)
+    const tools:Schema[]=[]
+    const supports=Object.keys(this.capabilities)
+    // Older servers omit capabilities altogether. Resource-only servers may omit tools.
+    if(!supports.length||this.capabilities.tools){
+      for(const [index,t] of (await this.pages('tools')).entries()){
         if(!validTool(t)){
           this.warn('Skipped malformed tool schema at index '+index)
           continue
         }
         tools.push({name:'mcp__'+server+'__'+t.name,description:t.description||t.name,input_schema:t.inputSchema,isDeferred:true})
       }
-      cursor=page.nextCursor
-    }while(cursor)
+    }
+    if(!this.config.url&&!this.proc)throw Error('MCP disconnected')
+    this.tools=tools
+    this.onTools?.(tools)
+    this.connected=true
     if(this.config.url&&this.config.subscribe!==false)void this.subscribe()
     return tools
   }
-  async call(name:string,args:any){
-    const r=await this.rpc('tools/call',{name,arguments:args})
+  async resources(){await this.list();return this.pages('resources')}
+  async prompts(){await this.list();return this.pages('prompts')}
+  async read(uri:string){await this.list();return this.limit(await this.rpc('resources/read',{uri}))}
+  async call(name:string,args:any,validate?:(schema:Schema,args:any)=>void){
+    const tools=await this.list()
+    const tool=tools.find(t=>t.name==='mcp__'+this.server+'__'+name)
+    if(!tool)throw Error('MCP tool unavailable after discovery: '+name)
+    validate?.(tool,args)
+    return this.limit(await this.rpc('tools/call',{name,arguments:args}))
+  }
+  limit(r:any){
     const body=JSON.stringify(r),limit=mcpLimit()*4
     if(r.isError)throw Error(body.slice(0,limit))
     return Buffer.byteLength(body)>limit?{truncated:true,preview:Buffer.from(body).subarray(0,limit).toString()}:r
   }
-  close(){this.controller.abort();if(this.proc)killTree(this.proc)}
+  close(){this.connected=false;this.controller.abort();if(this.proc){killTree(this.proc);this.proc.kill()}}
 }

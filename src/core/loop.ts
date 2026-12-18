@@ -12,7 +12,7 @@ import {assemble,reminder,snapshot} from './prompt-assembler.ts'
 import {Hooks} from './hooks.ts'
 import {permission,readOnly,modes} from './permissions.ts'
 import {redact} from './guardrails.ts'
-import {positive,effortLevel,outputLimit,labels,template,tokens,type Message} from './shared.ts'
+import {sha,positive,effortLevel,outputLimit,labels,template,tokens,type Message} from './shared.ts'
 
 export function subagentLimit(env=process.env,memory=os.totalmem()){
   return positive(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS,memory<=4*1024**3?32:64)
@@ -34,7 +34,15 @@ function attachmentMetadata(items:any){
 export const requeueWindow=10000
 const text=(text:string)=>({type:'text',text})
 const prose=(msg:any)=>msg.content.filter((b:any)=>b.type==='text').map((b:any)=>b.text).join('\n')
+function fingerprint(name:string,input:any){
+  return sha(JSON.stringify([name,input],(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?
+    Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v))
+}
+
 export class Loop {
+  grants=new Set<string>()
+  overrides:string[]=[]
+  repeat={key:'',count:0,progress:''}
   o:any
   session:Session
   tools:Tools
@@ -51,6 +59,7 @@ export class Loop {
   concurrency:{active:number,limit:number}
   mcpQueue:string[]=[]
   constructor(opts:any={},parent?:Loop){
+    const explicit=opts.explicit??{mode:opts.mode!==undefined,model:opts.model!==undefined}
     if(!opts.settingsLoaded)opts=settingsFor(opts.cwd||process.cwd(),opts)
     this.concurrency=parent?.concurrency??{active:0,limit:subagentLimit()}
     const maxTokens=outputLimit(opts.maxTokens)
@@ -59,9 +68,21 @@ export class Loop {
     const extra=extraDirectories(s.cwd,opts)
     this.o={mode:'default',maxTurns:50,maxBudgetUsd:Infinity,mail:new Map(),...opts,maxTokens,cwd:s.cwd,sessionId:s.id,
       addDir:extra,roots:[s.cwd,...extra]}
+    if(s.resumed&&modes.includes(s.state.mode)){
+      if(explicit.mode)this.overrides.push('mode')
+      else if(['auto','acceptEdits','bypassPermissions'].includes(s.state.mode!)){
+        this.o.mode='default'
+        this.overrides.push('elevated mode reset')
+      }else this.o.mode=s.state.mode
+    }
     if(!modes.includes(this.o.mode))throw Error('Invalid mode')
     this.billing=opts.billing||{cost:0,input:0,output:0}
     this.provider=createProvider({...opts,cwd:s.cwd})
+    if(s.resumed&&typeof s.state.model==='string'&&s.state.model){
+      if(explicit.model)this.overrides.push('model')
+      else this.provider.model=s.state.model
+    }
+    if(s.resumed)this.persist()
     this.o.snapshot=snapshot(s,this.o)
     this.o.skills=discoverSkills(s.cwd,extra)
     this.o.agentDefinitions=opts.agentDefinitions||discoverAgents(s.cwd,opts.agents,extra)
@@ -83,18 +104,26 @@ export class Loop {
     this.contexts.push(...r.context)
     return r
   }
+  persist(){this.session.saveState(this.o.mode,this.provider.model)}
+  setMode(mode:string){
+    if(!modes.includes(mode))throw Error('Invalid mode')
+    if(mode==='plan'&&this.o.mode!=='plan')this.o.previousMode=this.o.mode
+    this.o.mode=mode
+    this.persist()
+  }
   async switchModel(model:string){
     if(!model||model===this.provider.model)return
     await this.hook('PreModelSwitch',{from:this.provider.model,to:model})
     await this.hook('ConfigChange',{field:'model',model})
     this.provider.model=model
+    this.persist()
   }
   async start(){
     if(this.started)return
     await this.tools.connect()
     this.o.initialTools=this.tools.pool().map(t=>t.name)
     this.o.deferredNames=this.tools.all.filter(t=>t.isDeferred).map(t=>t.name)
-    await this.hook('SessionStart',{source:this.o.resume?'resume':'startup'})
+    await this.hook('SessionStart',{source:this.session.resumed?'resume':'startup'})
     this.started=true
     this.emit('system',{subtype:'init',tools:this.tools.pool().map(t=>t.name),model:this.o.agentModel||this.provider.model})
   }
@@ -258,13 +287,36 @@ export class Loop {
           input=q.input;validate(schema,input);p=decide()
           if(p.action==='deny')throw Error('Denied: '+p.reason)
         }
-        const approved=q.decision==='allow'||await this.o.approve?.(name,input,reason)
-        if(!approved)throw Error('Denied: '+reason)
+        while(q.decision!=='allow'){
+          const key=fingerprint(name,input)
+          const grantable=name!=='ExitPlanMode'&&pre.decision!=='ask'&&q.decision!=='ask'&&p.reason==='permission required'
+          if(grantable&&this.grants.has(key))break
+          const answer=await this.o.approve?.(name,input,pre.reason||p.reason,grantable)
+          if(answer===true||answer?.action==='once')break
+          if(answer?.action==='session'&&grantable){this.grants.add(key);break}
+          if(answer?.action!=='edit')throw Error('Denied: '+(answer?.reason||reason))
+          input=answer.input
+          validate(schema,input)
+          const review=await this.hook('PreToolUse',data())
+          input=review.input??input
+          validate(schema,input)
+          p=decide()
+          if(p.action==='deny')throw Error('Denied: '+p.reason)
+          // Every edit gets a fresh review, even if the replacement is otherwise allowed.
+          if(review.decision==='ask')pre.decision='ask'
+          const again=await this.hook('PermissionRequest',{...data(),reason:p.reason})
+          if(again.decision==='ask')q.decision='ask'
+          if(again.input){
+            input=again.input;validate(schema,input);p=decide()
+            if(p.action==='deny')throw Error('Denied: '+p.reason)
+          }
+        }
       }
       this.check()
       this.emit('tool_use',{name,input,id:b.id})
       const output=await this.tools.run(name,input,{signal:this.controller?.signal,delegate:(i:any)=>this.delegate(i),skill:(i:any)=>this.skill(i.skill,i.args)})
       this.check()
+      if(name==='EnterPlanMode'||name==='ExitPlanMode')this.persist()
       const failed=output?.status!=='stopped'&&(output?.code!=null&&output.code!==0||!!output?.timedOut)
       if(failed)throw Error(JSON.stringify(output))
       await this.hook('PostToolUse',{...data(),tool_response:output})
@@ -276,13 +328,30 @@ export class Loop {
       return finish(e.message,true)
     }
   }
+  monitor(b:any,key:string,result:any){
+    const poll=['TaskOutput','TaskGet','TaskList'].includes(b.name)
+    const progress=poll?sha(JSON.stringify(result.content)):''
+    const count=this.repeat.key===key&&this.repeat.progress===progress?this.repeat.count+1:1
+    this.repeat={key,count,progress}
+    if(count>12)throw Error('repeated_tool_calls: no progress polling '+b.name)
+    if(count===3||count===8){
+      const message=b.name+' repeated '+count+' times without progress. '+(count===3?
+        'Try a different approach.':'Stop repeating this call. Summarize the blocker or ask the user for help.')
+      this.contexts.push(message)
+      this.emit('system',{subtype:'repeat_warning',message})
+    }
+  }
   async batch(calls:any[]){
-    const results=[]
+    const results=[],keys=calls.map(b=>fingerprint(b.name,b.input))
     for(let j=0;j<calls.length;){
-      if(!readOnly.has(calls[j].name)){results.push(await this.tool(calls[j++]));continue}
-      const start=j++
-      while(j<calls.length&&readOnly.has(calls[j].name))j++
-      results.push(...await Promise.all(calls.slice(start,j).map(b=>this.tool(b))))
+      const start=j++,name=calls[start].name
+      if(this.repeat.key===keys[start]&&this.repeat.count>=12&&!['TaskOutput','TaskGet','TaskList'].includes(name))
+        throw Error('repeated_tool_calls: stopped after 12 identical '+name+' calls without progress')
+      // Evaluate progress in submission order, regardless of read completion order.
+      if(readOnly.has(name))while(j<calls.length&&readOnly.has(calls[j].name)&&keys[j]!==keys[j-1])j++
+      const group=await Promise.all(calls.slice(start,j).map(b=>this.tool(b)))
+      group.forEach((r,i)=>this.monitor(calls[start+i],keys[start+i],r))
+      results.push(...group)
     }
     await this.hook('PostToolBatch',{tools:calls,results})
     return results
@@ -295,6 +364,8 @@ export class Loop {
   }
   async turn(prompt:string,signal?:AbortSignal,attachments:any[]=this.o.attachments??[],images:any[]=[]){
     if(signal?.aborted)signal.throwIfAborted()
+    this.persist()
+    this.repeat={key:'',count:0,progress:''}
     await this.start()
     signal?.throwIfAborted()
     const s=this.session,o=this.o,c=new Compactor(),ctx:any={}

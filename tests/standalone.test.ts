@@ -48,7 +48,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.351-slim.5')
+  assert.equal(meta('--version'),'2.1.351-slim.6')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
 })
@@ -298,4 +298,21 @@ test('bare executable validates structured output and sends image tool results w
   assert.equal(o.requests[1].body.output_config.effort,'max')
   assert.ok(!JSON.stringify(events).includes(data))
   assert.doesNotMatch(JSON.stringify(events),/\x1b\[/)
+})
+
+test('bare executable keeps help and typos local and resumes the selected model in plan mode',()=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'local-'))
+  const run=(args:string[],input='')=>{
+    const r=spawnSync(bin,args,{input,cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000})
+    assert.equal(r.status,0,r.error?.message||r.stderr)
+    assert.doesNotMatch(r.stdout,/\x1b|API key required/i)
+    return r
+  }
+  assert.match(run([],'/help\n/hlep\n/plan\n/model local-fixture\n/exit\n').stdout,/Tab.*Unknown command.*\/help.*read-only/s)
+  const [item]=JSON.parse(run(['sessions','list']).stdout)
+  assert.equal(item.mode,'plan')
+  assert.equal(item.model,'local-fixture')
+  const r=run(['--continue'],'/status\n/exit\n')
+  assert.equal(JSON.parse(r.stdout).session,item.id)
+  assert.match(r.stderr,/mode=plan.*model=local-fixture.*Read/)
 })

@@ -7,7 +7,9 @@ import {discoverAgents,discoverSkills,skillList,extraDirectories} from './core/s
 import {createProvider} from './providers/index.ts'
 import {Hooks} from './core/hooks.ts'
 import {settingsFor} from './core/config.ts'
-import {command,display,inlineFiles} from './core/repl.ts'
+import {panel,pasteDecoder,terminalInput} from './core/input.ts'
+import {sessions} from './core/session.ts'
+import {command,display,inlineFiles,approval} from './core/repl.ts'
 import {interrupts} from './core/terminal.ts'
 import {loadSchema} from './core/schema.ts'
 import {Loop} from './core/loop.ts'
@@ -17,11 +19,12 @@ import {readConfig,save,tokens,outputLimit,effortLevel} from './core/shared.ts'
 import {streamImage} from './tools/files.ts'
 import {agents,worktree} from './tools/tasks.ts'
 
-const version='2.1.351-slim.5'
+const version='2.1.351-slim.6'
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai --api-key KEY --base-url URL --model NAME',
  'skills | agents [--agents JSON] | --worktree, -w [name] --effort low|medium|high|max --json-schema JSON|PATH (-p)',
+ 'sessions list | /help /history /branches /fork /export [path]',
  'doctor | agents | mcp add <name> <command|url> [args...] | mcp list | mcp remove <name>',
  '--version --help -p --print --input-format text|stream-json --output-format text|json|stream-json',
  '--model NAME --mode, --permission-mode '+modes.join('|'),
@@ -74,6 +77,7 @@ function parse(argv:string[]){
     else throw Error('Unknown option '+arg)
   }
   const o:any={inputFormat:'text',outputFormat:'text',...settingsFor(process.cwd(),settings),...opts}
+  o.explicit={mode:!!(opts.mode||settings.mode||settings.permissions?.defaultMode),model:!!(opts.model||settings.model)}
   if(o.jsonSchema!==undefined&&!o.print)throw Error('--json-schema requires -p')
   o.effort=effortLevel(opts.effort??process.env.CLAUDE_EFFORT??o.effort)
   o.maxTokens=outputLimit(opts.maxTokens??process.env.CLAUDE_MAX_TOKENS??o.maxTokens)
@@ -81,11 +85,13 @@ function parse(argv:string[]){
   return {o,prompt:words.join(' ')}
 }
 async function main(args:string[]){
+  if(args[0]==='sessions'&&args[1]==='list')return print(sessions(process.cwd()))
   if(args[0]==='mcp')return mcp(args.slice(1))
   if(['--version','-v'].includes(args[0]))return print(version)
   if(['--help','-h'].includes(args[0]))return print(help)
   const {o,prompt}=parse(args)
   const cwd=process.cwd()
+  if(prompt==='sessions list')return print(sessions(cwd))
   const extra=extraDirectories(cwd,o)
   if(!o.print&&prompt==='agents')return print([...new Set([...agents,...discoverAgents(cwd,o.agents,extra).keys()])])
   if(!o.print&&prompt==='skills')return print(skillList(discoverSkills(cwd,extra)))
@@ -135,6 +141,10 @@ async function main(args:string[]){
 }
 async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string){
   const s=loop.session
+  if(s.resumed){
+    o.auth.model=loop.provider.model
+    console.error(redact('Resumed '+s.id+' [mode='+loop.o.mode+' | model='+loop.provider.model+']. Read files again before editing (stale_read). Startup overrides: '+(loop.overrides.join(', ')||'none')+'.'))
+  }
   const ui=!o.print&&o.outputFormat==='text'&&o.inputFormat==='text'?display(loop):undefined
   if(ui)loop.o.emit=ui.emit
   let busy:AbortController|undefined
@@ -155,7 +165,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
       result=busy?.signal.aborted?'Interrupted':e.message
       is_error=true
       if(o.print||e.message==='max_tokens_truncated')process.exitCode=1
-    }finally{busy=undefined}
+    }finally{busy=undefined;ui?.ready()}
     const structured=!is_error&&o.jsonSchema!==undefined?{structured_output:JSON.parse(result)}:{}
     const record={...structured,type:'result',subtype:is_error?'error':'success',is_error,result,session_id:s.id,num_turns:loop.turns-before,
       duration_ms:Date.now()-now,total_cost_usd:loop.billing.cost,usage:loop.billing}
@@ -184,7 +194,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
         }else if(frame.type==='control_request'){
           if(r.subtype==='interrupt')interrupt()
           if(r.subtype==='set_model'&&r.model)await loop.switchModel(r.model)
-          if(r.subtype==='set_permission_mode'&&modes.includes(r.mode))loop.o.mode=r.mode
+          if(r.subtype==='set_permission_mode'&&modes.includes(r.mode))loop.setMode(r.mode)
           print({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{session_id:s.id,model:loop.provider.model}}})
         }else if(frame.type==='user'){
           const value=frame.message?.content??frame.content
@@ -198,39 +208,64 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
       for(const done of pending.values())done(false)
       return await queue
     }
+    const menu=panel(loop.o.skills)
     if(o.print){
       if(!prompt&&!process.stdin.isTTY){process.stdin.setEncoding('utf8');for await(const b of process.stdin)prompt+=b}
       if(!prompt.trim())throw Error('Missing prompt')
-      return await run(prompt)
+      const [cmd]=prompt.split(/\s+/)
+      if(cmd==='/help')return print(menu.help)
+      if(cmd.startsWith('/')&&!loop.o.skills.has(cmd.slice(1))){
+        process.exitCode=1
+        throw Error(menu.suggest(cmd))
+      }
+      return await run(prompt.replace(/^say\s+(?=\/)/,''))
     }
-    const rl=createInterface({input:process.stdin,output:process.stdout,historySize:0})
-    const lines=process.stdin.isTTY?undefined:rl[Symbol.asyncIterator]()
+    const tty=process.stdin.isTTY&&process.stdout.isTTY&&o.outputFormat==='text'
+    const terminal=tty?terminalInput(s.cwd,menu.names,onInterrupt):undefined
+    const rl=terminal?undefined:createInterface({input:process.stdin,terminal:false,crlfDelay:Infinity})
+    const lines=rl?.[Symbol.asyncIterator]()
     const closing=new AbortController()
-    const keys=interrupts(cancel,()=>{closing.abort();rl.close()},()=>{
-      if(process.stdin.isTTY){console.log('\nPress Ctrl+C again to exit.');rl.prompt(true)}
+    const close=()=>{closing.abort();terminal?.close();rl?.close()}
+    const keys=interrupts(cancel,close,()=>{
+      if(terminal){console.log('\nPress Ctrl+C again to exit.');terminal.refresh()}
     })
     interrupt=keys.press
-    async function question(q:string){
-      if(!lines)return rl.question(q,{signal:busy?.signal??closing.signal})
-      const line=await lines.next()
-      if(line.done)throw Error('End of input')
-      return line.value
+    async function question(q:string,main=false){
+      if(terminal)return terminal.question(q,busy?.signal??closing.signal,main)
+      // A terminal relay can pass paste markers even when stdin is a pipe.
+      // readline has normalized CR/LF boundaries. Only commit an unframed EOL.
+      let value='',ready=false
+      const feed=pasteDecoder(chunk=>{value+=chunk;ready=chunk.endsWith('\n')},paste=>value+=paste)
+      while(!ready){
+        const line=await lines!.next()
+        if(line.done)throw Error('End of input')
+        feed(line.value+'\n')
+      }
+      return value.slice(0,-1)
     }
-    rl.on('SIGINT',onInterrupt)
-    rl.setPrompt('> ')
     loop.o.ask=(q:string)=>question(redact(q)+' ')
-    loop.o.approve=async (name:string,input:any,reason:string)=>/^y(es)?$/i.test(await question(redact(name+' '+JSON.stringify(input)+' ('+reason+') [y/N] ')))
+    let reviews=Promise.resolve()
+    loop.o.approve=(name:string,input:any,reason:string,grantable:boolean)=>{
+      const task=reviews.then(()=>approval(question,s.cwd,name,input,reason,grantable))
+      reviews=task.then(()=>{},()=>{})
+      return task
+    }
     try{
-      if(prompt)await run(prompt)
+      let initial=prompt
       while(true){
         let entry
         keys.prompt()
-        try{entry=(await question('> ')).trim()}catch{break}
+        const label=redact('['+loop.o.mode+' | '+loop.provider.model+'] > ')
+        try{entry=initial||await question(label,true);initial=''}catch{break}
         keys.busy()
         const [cmd,v]=entry.split(/\s+/)
         try{
+          if(!entry.trim())continue
+          if(/^say\s+\//.test(entry)){await run(entry.replace(/^say\s+/,''));continue}
+          if(entry.startsWith('!')&&entry.includes('\n')){await run(entry);continue}
+          if(cmd==='/help'){print(menu.help);continue}
           if(cmd==='/exit')break
-          else if(cmd==='/status')print({session:s.id,turns:loop.turns,cwd:s.cwd,mode:loop.o.mode})
+          else if(cmd==='/status')print({session:s.id,turns:loop.turns,cwd:s.cwd,mode:loop.o.mode,model:loop.provider.model})
           else if(cmd==='/usage')print(loop.billing)
           else if(cmd==='/context')print({messages:s.messages.length,estimated_tokens:tokens(s.messages),tools:loop.tools.pool().map(t=>t.name)})
           else if(cmd==='/model'){
@@ -259,16 +294,18 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
             else if(!switched)config.source=o.auth.source
             o.auth=loop.o.auth=config
             loop.provider=createProvider(o)
+            loop.persist()
             print(status(config))
           }
-          else if(cmd==='/permissions'){if(modes.includes(v))loop.o.mode=v;print(loop.o.mode)}
-          else if(cmd==='/plan'){loop.o.previousMode=loop.o.mode;print(loop.o.mode='plan')}
+          else if(cmd==='/permissions'){if(v)loop.setMode(v);print(loop.o.mode)}
+          else if(cmd==='/plan'){loop.setMode('plan');print('plan (read-only). Use /permissions default or approve ExitPlanMode to exit.')}
           else if(await command(loop,entry,print))continue
           else if(cmd==='/retry'){const p=loop.requeue();if(p)await run(p);else print('No recent interrupted prompt')}
-          else if(entry)await run(entry)
+          else if(cmd.startsWith('/')&&!loop.o.skills.has(cmd.slice(1)))print(menu.suggest(cmd))
+          else await run(entry)
         }catch(e:any){print(e.message)}
       }
-    }finally{rl.close()}
+    }finally{close()}
   }finally{process.off('SIGINT',onInterrupt)}
 }
 main(process.argv.slice(2)).catch(e=>{console.error(redact(e.message));process.exitCode=1})

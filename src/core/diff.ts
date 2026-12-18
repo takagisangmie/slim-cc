@@ -8,7 +8,7 @@ export function changeSummary(before:string,after:string){
   while(end<Math.min(a.length,b.length)-start&&a.at(-1-end)===b.at(-1-end))end++
   const left=a.slice(start,a.length-end),right=b.slice(start,b.length-end)
   // Bound work for whole-file replacements and bound the response even for a huge line.
-  const changes=left.length*right.length<=4000000?diff(left,right):
+  const changes=!left.length&&!right.length?[]:left.length*right.length<=4000000?diff(left,right):
     [...left.map(s=>[1,s] as const),...right.map(s=>[-1,s] as const)]
   const added=changes.filter(([kind])=>kind===-1).length
   const removed=changes.filter(([kind])=>kind===1).length

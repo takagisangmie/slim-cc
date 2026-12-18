@@ -7,7 +7,8 @@ import {once} from 'node:events'
 import {createServer} from 'node:http'
 import http from 'node:http'
 import dns from 'node:dns/promises'
-import {Readable} from 'node:stream'
+import {terminalInput,complete,panel} from '../src/core/input.ts'
+import {PassThrough,Readable} from 'node:stream'
 import {EventEmitter} from 'node:events'
 import {webFetch,publicAddress,readableHTML} from '../src/tools/web.ts'
 import {palette,interrupts} from '../src/core/terminal.ts'
@@ -52,6 +53,7 @@ async function cli(cwd:string,opts:any,args:string[],input='',expectedCode=0){
   proc.stderr.on('data',b=>err+=b)
   proc.stdin.end(input)
   const [code]=await once(proc,'close')
+  if(opts.stderr)opts.stderr(err)
   assert.equal(code,expectedCode,err+out)
   return out.trim()
 }
@@ -1710,4 +1712,229 @@ test('WebFetch request deadlines return a recoverable tool error instead of inte
     assert.equal(result.is_error,true)
     assert.match(result.content,/timeout/i)
   }finally{clearTimeout(keep)}
+})
+
+test('v6 terminal keeps split bracketed paste together, recalls safe history and restores drafts',async t=>{
+  const cwd=tmp(t),input:any=new PassThrough(),output=new PassThrough()
+  input.setRawMode=(raw:boolean)=>input.isRaw=raw
+  const menu=panel(new Map([['review',{}]]))
+  const terminal=terminalInput(cwd,menu.names,()=>{},input,output)
+  t.after(terminal.close)
+  const ask=(main=true)=>terminal.question('> ',AbortSignal.timeout(3000),main)
+  function type(value:string,main=true){
+    const line=ask(main)
+    input.write(value+'\r')
+    return line
+  }
+  for(const sep of ['\r','\n','\r\n']){
+    let sent=false
+    const line=ask().then(v=>{sent=true;return v})
+    for(const ch of '\x1b[200~  first'+sep+'第二行'+sep+'last  \x1b[201~')input.write(ch)
+    await Promise.resolve()
+    assert.equal(sent,false)
+    input.write('\r')
+    assert.equal(await line,'  first\n第二行\nlast  ')
+  }
+  await type('safe')
+  await type('/login opaque')
+  await type('echo --api-key hidden')
+  await type('sk-abcdefghijk')
+  await type('s',false)
+  assert.equal(await type('\x1b[A'),'safe')
+  assert.equal(await type('draft\x1b[A\x1b[B'),'draft')
+  assert.equal(await type('/hel\t'),'/help')
+  save(path.join(cwd,'two words.md'),'hi')
+  assert.equal(await type('see @two\t'),'see @"two words.md"')
+  assert.deepEqual(complete('/rev',cwd,menu.names)[0],['/review'])
+  assert.deepEqual(complete('@../',cwd,menu.names)[0],[])
+  terminal.close()
+  assert.equal(input.isRaw,false)
+  assert.match(output.read().toString(),/\x1b\[\?2004h.*first.*第二行.*last.*\x1b\[\?2004l/s)
+})
+test('v6 simulated TTY sends one prompt per confirmed paste while pipes retain line protocol',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok,ok,ok,ok,ok,ok)
+  const preload="for(const stream of [process.stdin,process.stdout])Object.defineProperty(stream,'isTTY',{value:true});process.stdin.setRawMode=()=>{}"
+  const proc=spawn(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(preload),path.join(root,'src/cli.ts')],{
+    cwd,windowsHide:true,timeout:12000,env:{...childEnv(),TERM:'xterm',USERPROFILE:cwd,HOME:cwd,ANTHROPIC_API_KEY:o.apiKey,ANTHROPIC_BASE_URL:o.baseURL,ANTHROPIC_MODEL:'tty-fixture'}})
+  const closed=once(proc,'close')
+  let stdout='',stderr=''
+  proc.stdout.on('data',b=>stdout+=b)
+  proc.stderr.on('data',b=>stderr+=b)
+  proc.stdin.end(['\r','\n','\r\n'].map(e=>'\x1b[200~first'+e+'second\x1b[201~\r').join('')+'AFTER-LAB\r/exit\r')
+  assert.equal((await closed)[0],0,stderr)
+  assert.match(stdout,/\[default \| tty-fixture\].*Waiting.*Ctrl\+C/s)
+  const out=await cli(cwd,o,[],'pipe1\r\npipe2\n/exit\n')
+  assert.doesNotMatch(out,/\x1b|Waiting|Ctrl\+C/)
+  assert.deepEqual(o.requests.map(r=>r.body.messages.at(-1).content[0].text),[...Array(3).fill('first\nsecond'),'AFTER-LAB','pipe1','pipe2'])
+})
+test('v6 terminal relay with explicit paste markers groups lines and drops an unfinished paste on EOF',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok,ok,ok)
+  const input='one\n\x1b[200~two\rthree\r\nfour\nfive\x1b[201~\r\nsix\n\x1b[200~unfinished\nignored\n'
+  const out=await cli(cwd,o,[],input)
+  assert.deepEqual(o.requests.map(r=>r.body.messages.at(-1).content[0].text),['one','two\nthree\nfour\nfive','six'])
+  assert.doesNotMatch(out,/\x1b/)
+})
+test('v6 help, unknown commands, history and sessions list stay local with explicit text escape',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok)
+  const out=await cli(cwd,o,[],'/help\n/hlep\n/not-a-command\n/history\n/branches\n/diff\n/exit\n')
+  assert.match(out,/\/export.*Tab.*Unknown command \/hlep.*\/help.*say \/not-a-command.*No user prompts.*No tracked changes/s)
+  assert.match(await cli(cwd,o,['-p','/help']),/Tab completes/)
+  await assert.rejects(cli(cwd,o,['-p','/hlep']),/Unknown command.*\/help/)
+  assert.equal(await cli(cwd,o,['sessions','list']),'[]')
+  assert.equal(fs.existsSync(path.join(cwd,'.clone')),false)
+  assert.equal(o.requests.length,0)
+  await cli(cwd,o,[],'say /typo hello\n/exit\n')
+  assert.equal(o.requests.length,1)
+  assert.equal(o.requests[0].body.messages[0].content[0].text,'/typo hello')
+})
+test('v6 plan, model, stale read boundary, overrides and fork ancestry survive separate CLI processes',async t=>{
+  const cwd=tmp(t),file=path.join(cwd,'note.txt')
+  save(file,'safe')
+  const edit=message(use('Edit',{file_path:'note.txt',old_string:'safe',new_string:'wrong'}))
+  const o=await mock(t,message(use('Read',{file_path:'note.txt'})),ok,edit,ok,edit,ok)
+  const banner:string[]=[]
+  const opts={...o,stderr:(v:string)=>banner.push(v)}
+  const start=await cli(cwd,opts,[],'/plan\n/plan\n/model qa-model\ninspect\n/exit\n')
+  assert.match(start,/permissions default.*permissions default/s)
+  const list=JSON.parse(await cli(cwd,o,['sessions','list']))
+  assert.equal(list.length,1)
+  const {id,mode,model,at}=list[0]
+  assert.ok(Date.parse(at))
+  assert.equal(mode,'plan');assert.equal(model,'qa-model')
+  await cli(cwd,opts,['--continue','-p','change'])
+  assert.match(banner.at(-1)!,/mode=plan.*model=qa-model.*Read.*stale_read/)
+  assert.equal(o.requests[2].body.model,'qa-model')
+  assert.match(o.requests[3].body.messages.at(-1).content[0].content,/read-only/)
+  const fork=JSON.parse(await cli(cwd,opts,['--resume',id,'--fork-session'],'/status\n/exit\n'))
+  assert.notEqual(fork.session,id)
+  assert.equal(fork.mode,'plan')
+  assert.equal(fork.model,'qa-model')
+  const branches=JSON.parse(await cli(cwd,o,['sessions','list']))
+  assert.equal(branches[0].parent,id)
+  const latest=JSON.parse(await cli(cwd,opts,['--fork-session'],'/status\n/exit\n'))
+  assert.notEqual(latest.session,fork.session)
+  assert.equal(latest.mode,'plan')
+  await cli(cwd,opts,['--resume',id,'--mode','acceptEdits','--model','override','-p','change again'])
+  assert.match(banner.at(-1)!,/mode=acceptEdits.*model=override.*overrides: mode, model/)
+  assert.match(o.requests[5].body.messages.at(-1).content[0].content,/Read it first/)
+  assert.equal(fs.readFileSync(file,'utf8'),'safe')
+  assert.equal(JSON.parse(await cli(cwd,o,['--resume',id],'/status\n/exit\n')).mode,'default')
+})
+test('v6 /fork, /history and new-file-only exports mask credentials, references and reasoning',async t=>{
+  const cwd=tmp(t),o=await mock(t,message({type:'thinking',thinking:'private-thinking'},say('answer')))
+  save(path.join(cwd,'note'),'not-for-export')
+  const out=await cli(cwd,o,[],['inspect '+o.apiKey+' @note','/history','/fork','/branches','/export notes.json','/export notes.md','/export notes.md','/export ../bad.md','/exit',''].join('\n'))
+  assert.match(out,/recent.*parent.*worktree.*Exported.*EEXIST.*Choose a new/s)
+  for(const file of ['notes.json','notes.md']){
+    const raw=fs.readFileSync(path.join(cwd,file),'utf8')
+    assert.match(raw,/inspect \[REDACTED\].*answer/s)
+    assert.doesNotMatch(raw,/mock-local-key|not-for-export|private-thinking/)
+  }
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cwd,'notes.json'),'utf8')).messages.length,2)
+  assert.equal(o.requests.length,1)
+})
+test('v6 approval once, exact session scope, denial reason and edited JSON with revalidation',async t=>{
+  const cwd=tmp(t)
+  const req=(file_path:string)=>message(use('Write',{content:'ok',file_path}))
+  const o=await mock(t,req('a'),req('b'),req('b'),req('c'),req('d'),req('e'),ok)
+  await cli(cwd,o,[],'go\ny\ns\nn keep this file\ne\n{"file_path":"f","content":"changed"}\ny\ne\n{"file_path":"../outside","content":"never"}\n/exit\n')
+  const result=(i:number)=>o.requests[i].body.messages.at(-1).content[0]
+  assert.equal(result(3).is_error,false,JSON.stringify([1,2,3,4,5,6].map(result)))
+  assert.match(result(4).content,/keep this file/)
+  assert.match(result(6).content,/outside working directories/)
+  for(const f of ['a','b','f'])assert.equal(fs.readFileSync(path.join(cwd,f),'utf8'),f==='f'?'changed':'ok')
+  for(const f of ['c','d','e'])assert.equal(fs.existsSync(path.join(cwd,f)),false)
+})
+
+test('v6 stdio EOF fails immediately without replay and reconnect refreshes tool definitions and resources',async t=>{
+  const cwd=tmp(t)
+  const script=[
+    "const fs=require('fs'),mark='operations',fresh=fs.existsSync(mark)",
+    "require('readline').createInterface({input:process.stdin}).on('line',line=>{",
+    "const {id,method,params}=JSON.parse(line); if(!id)return; let result={}",
+    "if(method==='initialize')result={capabilities:{tools:{},resources:{},prompts:{}}}",
+    "if(method==='tools/list')result={tools:[{name:fresh?'updated':'mutate',inputSchema:{type:'object'}}]}",
+    "if(method==='tools/call'){fs.appendFileSync(mark,params.name+'\\n');if(!fresh){console.log(JSON.stringify({method:'notifications/closing'}));setTimeout(()=>process.exit(1),7000);return}result={ok:true}}",
+    "if(method==='resources/list')result=params.cursor?{resources:[{uri:'fixture://two'}]}:{resources:[{uri:'fixture://one'}],nextCursor:'more'}",
+    "if(method==='resources/read')result={contents:[{uri:params.uri,text:'resource-value'}]}",
+    "if(method==='prompts/list')result={prompts:[{name:'test-prompt'}]}",
+    "console.log(JSON.stringify({id,result}))})"
+  ].join('\n')
+  save(path.join(cwd,'rpc.cjs'),script)
+  const mcpServers={fixture:{command:process.execPath,args:['rpc.cjs']}}
+  const l=loop(t,{cwd,mode:'bypassPermissions',mcpServers})
+  await l.start()
+  const c=l.tools.clients.get('fixture')!
+  l.tools.discover({query:'mutate'})
+  // Windows keeps duplicate stdout handles open until process exit. Inject the
+  // stream EOF after the real child has confirmed the write, before it exits.
+  const original=c.proc
+  t.after(()=>{if(original.exitCode===null)original.kill()})
+  const handle=c.onEvent
+  c.onEvent=e=>{
+    handle?.(e)
+    if(e.method==='notifications/closing')original.stdout.push(null)
+  }
+  const start=Date.now()
+  const result=await l.tool(use('mcp__fixture__mutate',{}))
+  assert.equal(result.is_error,true)
+  assert.match(result.content,/disconnected.*not replayed/)
+  assert.ok(Date.now()-start<5000)
+  assert.equal(c.connected,false)
+  assert.equal(c.pending.size,0)
+  const uri='fixture://one'
+  assert.equal((await c.read(uri)).contents[0].text,'resource-value')
+  assert.ok(c.connected)
+  assert.equal(l.tools.all.some(t=>t.name.endsWith('__mutate')),false)
+  assert.equal(l.tools.all.some(t=>t.name.endsWith('__updated')),true)
+  assert.equal(fs.readFileSync(path.join(cwd,'operations'),'utf8'),'mutate\n')
+  assert.equal((await c.call('updated',{})).ok,true)
+  const replacement=c.proc
+  const closed=once(replacement,'close')
+  replacement.kill()
+  await closed
+  assert.equal(c.connected,false)
+  assert.equal((await c.prompts())[0].name,'test-prompt')
+  await l.close()
+  const o=await mock(t)
+  const out=await cli(cwd,o,['--settings',JSON.stringify({mcpServers})],
+    '/mcp resources fixture\n/mcp prompts\n/mcp read fixture fixture://one\n/mcp\n/exit\n')
+  assert.match(out,/fixture:\/\/one.*fixture:\/\/two.*test-prompt.*resource-value.*"connected":true/s)
+  assert.equal(o.requests.length,0)
+})
+test('v6 MCP resources-only server can advertise resources without tools',async t=>{
+  const server=await mock(t,{json:{id:1,result:{capabilities:{resources:{}}}}},{json:{}},
+    {json:{id:3,result:{resources:[{uri:'demo://file'}]}}},{json:{id:4,result:{contents:[{text:'hello'}]}}})
+  const c=new MCP({url:server.baseURL,subscribe:false})
+  t.after(()=>c.close())
+  assert.deepEqual(await c.list('files'),[])
+  const [r]=await c.resources()
+  assert.equal((await c.read(r.uri)).contents[0].text,'hello')
+  assert.deepEqual(server.requests.map(r=>r.body.method),['initialize','notifications/initialized','resources/list','resources/read'])
+  assert.equal(server.requests.at(-1)!.body.params.uri,'demo://file')
+})
+test('v6 identical canonical tool inputs warn at 3 and 8 and stop before execution 13, resetting next turn',async t=>{
+  const calls=Array.from({length:13},(_,i)=>message(use('Glob',i%2?{path:'.',pattern:'*.js'}:{pattern:'*.js',path:'.'})))
+  const o=await mock(t,...calls,ok)
+  let executions=0
+  const l=loop(t,{...o,hooks:{PreToolUse:[()=>{executions++}]}})
+  await assert.rejects(l.turn('find'),/repeated_tool_calls/)
+  assert.equal(executions,12)
+  assert.equal(o.requests.length,13)
+  for(const [i,phrase] of [[3,'Try a different approach'],[8,'Stop repeating']] as const)
+    assert.match(JSON.stringify(o.requests[i].body.messages.at(-1)),new RegExp(phrase))
+  assert.equal(await l.turn('new'),'done')
+  assert.equal(l.repeat.count,0)
+})
+test('v6 changing task output is progress while identical stalled polls still trip the breaker',async t=>{
+  const l=loop(t)
+  let n=0
+  l.session.discoveredTools.add('TaskOutput')
+  t.mock.method(l.tools.jobs,'output',async()=>({status:'running',output:String(n)}))
+  const call=()=>use('TaskOutput',{task_id:'job',block:false})
+  for(;n<15;n++)await l.batch([call()])
+  assert.equal(l.repeat.count,1)
+  assert.deepEqual(l.contexts,[])
+  await assert.rejects(l.batch(Array.from({length:13},call)),/repeated_tool_calls/)
+  assert.equal(l.contexts.length,2)
 })

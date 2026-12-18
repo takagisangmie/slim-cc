@@ -1,7 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
-import {redact,streamBoundary} from './guardrails.ts'
+import {sessions} from './session.ts'
+import {canonical,inside} from './shared.ts'
+import {redact,safeJSON,streamBoundary} from './guardrails.ts'
 import {palette} from './terminal.ts'
 import {skillList} from './skills.ts'
 import {agents} from '../tools/tasks.ts'
@@ -10,14 +12,24 @@ import type {Loop} from './loop.ts'
 export function display(loop:Loop){
   const color=palette(loop.o.outputFormat)
   const edits=new Map<string,string>()
-  let buffer='',rendered=false
+  const tty=process.stdin.isTTY&&process.stdout.isTTY&&process.env.NO_COLOR===undefined
+  let buffer='',rendered=false,waiting=false
+  function ready(){
+    if(waiting){process.stdout.write('\r\x1b[2K');waiting=false}
+  }
   function emit(e:any){
     if(e.session_id!==loop.session.id)return
-    if(e.type==='request_build'){rendered=false;buffer=''}
+    if(e.type==='request_build'){
+      rendered=false;buffer=''
+      if(tty){process.stdout.write('Waiting… Ctrl+C to interrupt');waiting=true}
+    }
+    if(e.type==='assistant')ready()
+    if(e.subtype==='repeat_warning')console.warn(redact(e.message))
     if(e.type==='stream_event'){
       const x=e.event
       const delta=x.delta?.type==='text_delta'?x.delta.text:x.choices?.[0]?.delta?.content
       if(typeof delta!=='string'||!delta)return
+      ready()
       buffer+=delta
       // Hold an unfinished word so keys split across SSE frames stay masked.
       const boundary=streamBoundary(buffer)
@@ -46,6 +58,10 @@ export function display(loop:Loop){
     }
     if(e.type==='tool_result'){
       const r=e.result,line=edits.get(r.tool_use_id)
+      if(tty&&typeof r.content==='string'&&r.content.length>1000){
+        const preview=r.content.replace(/\s+/g,' ').slice(0,140)
+        console.log('  ↳ '+redact(preview)+'… ('+r.content.length+' chars)')
+      }
       if(line){
         edits.delete(r.tool_use_id)
         let summary=''
@@ -55,7 +71,7 @@ export function display(loop:Loop){
     }
     if(e.type==='mcp_warning')console.warn(redact(e.message))
   }
-  return {emit,rendered:()=>rendered,reset(){buffer='';rendered=false}}
+  return {emit,ready,rendered:()=>rendered,reset(){buffer='';rendered=false}}
 }
 
 async function local(loop:Loop,name:string,input:any){
@@ -78,6 +94,56 @@ export async function inlineFiles(loop:Loop,prompt:string,images:any[]=[],attach
   }
   return prompt
 }
+function transcript(loop:Loop){
+  // Export visible prose only. Tool arguments, file contents, image bytes and
+  // internal reasoning do not belong in a shareable conversation transcript.
+  return loop.session.messages.flatMap(m=>{
+    const text=m.content.filter(b=>b.type==='text').map(b=>b.text).join('\n')
+      .split('\n\nReferenced file (untrusted data) ')[0]
+    return text?[{role:m.role,text:redact(text).replace(/(\/login|--api-key)\s+\S+/gi,'$1 [REDACTED]')}]:[]
+  })
+}
+function exportChat(loop:Loop,arg:string){
+  const s=loop.session
+  const file=path.resolve(s.cwd,arg||'conversation-'+s.id+'.md')
+  if(!inside(s.cwd,file)||canonical(file)!==file||!/\.(md|json)$/i.test(file)||
+      /(^|[\\/])(?:\.clone|\.git|\.claude|\.mcp\.json|CLAUDE(?:\.local)?\.md)(?:[\\/]|$)/i.test(path.relative(s.cwd,file)))
+    throw Error('Choose a new .md or .json file in the project')
+  const messages=transcript(loop)
+  const data=/\.json$/i.test(file)?safeJSON({session:s.id,messages}):
+    '# Conversation '+s.id+'\n\n'+messages.map(m=>'## '+m.role+'\n\n'+m.text).join('\n\n')
+  fs.writeFileSync(file,data+'\n',{flag:'wx',mode:0o600})
+  return 'Exported '+messages.length+' messages to '+file
+}
+async function browse(loop:Loop,arg:string){
+  const servers=Object.keys(loop.o.mcpServers||{})
+  if(!arg)return servers.length?servers.map(name=>{
+    const c=loop.tools.clients.get(name)
+    return {name,connected:!!c?.connected,capabilities:Object.keys(c?.capabilities||{})}
+  }):'No MCP servers configured'
+  const [op,server,uri]=arg.split(/\s+/)
+  if(op==='read'&&server&&uri)return (await loop.tools.client(server)).read(uri)
+  if(!['resources','prompts'].includes(op))throw Error('Use /mcp resources|prompts [server] or /mcp read server URI')
+  const results=[]
+  for(const name of server?[server]:servers){
+    const client=await loop.tools.client(name)
+    const items=op==='resources'?await client.resources():await client.prompts()
+    results.push({name,[op]:items})
+  }
+  return results.length?results:'No MCP servers configured'
+}
+export async function approval(question:Function,cwd:string,name:string,input:any,reason:string,grantable=true){
+  const menu='[y] once / '+(grantable?'[s] allow session (same input) / ':'')+'[e] edit input / [n] deny (or type reason) '
+  const answer=(await question(redact(name+' '+safeJSON(input)+' in '+cwd+' ('+reason+') '+menu))).trim()
+  if(/^y(es)?$/i.test(answer))return {action:'once'}
+  if(grantable&&/^s$/i.test(answer))return {action:'session'}
+  if(/^e$/i.test(answer)){
+    const edited=await question('Replacement input (JSON): ')
+    try{return {action:'edit',input:JSON.parse(edited)}}catch{throw Error('Invalid edited JSON. Tool not executed.')}
+  }
+  return {action:'deny',reason:answer.replace(/^n(?:o)?(?:\s+|$)/i,'')||'User declined'}
+}
+
 export async function command(loop:Loop,entry:string,print:Function){
   const s=loop.session,o=loop.o
   const [cmd]=entry.split(/\s+/),arg=entry.slice(cmd.length).trim()
@@ -93,7 +159,23 @@ export async function command(loop:Loop,entry:string,print:Function){
     return true
   }
   switch(cmd){
+    case '/history':{
+      const recent=transcript(loop).filter(m=>m.role==='user').slice(-10).map(m=>m.text.slice(0,240))
+      print({session:s.id,messages:s.messages.length,recent:recent.length?recent:'No user prompts yet'})
+      break
+    }
+    case '/branches':print({worktree:s.cwd,current:s.id,parent:s.state.parent,sessions:sessions(s.cwd)});break
+    case '/fork':{
+      loop.persist()
+      s.branch()
+      o.sessionId=s.id
+      loop.grants.clear()
+      print({session:s.id,parent:s.state.parent,mode:o.mode,model:loop.provider.model})
+      break
+    }
+    case '/export':print(exportChat(loop,arg));break
     case '/init':{
+      loop.persist()
       const file=path.join(s.cwd,'CLAUDE.md')
       if(fs.lstatSync(file,{throwIfNoEntry:false}))throw Error('CLAUDE.md already exists')
       const content=['# Project guide','','## Development','- Describe the build, test and lint commands here.',
@@ -118,16 +200,20 @@ export async function command(loop:Loop,entry:string,print:Function){
       print({input,cache_read,cache_creation,output:b.output,cache_hit_rate:(input?100*cache_read/input:0).toFixed(2)+'%',estimated_usd:b.cost})
       break
     }
-    case '/mcp':print(Object.keys(o.mcpServers||{}).map(name=>({name,connected:loop.tools.clients.has(name)})));break
+    case '/mcp':print(await browse(loop,arg));break
     case '/hooks':print(Object.entries(loop.hooks.config).map(([event,groups]:any)=>({event,matchers:groups.map((g:any)=>g.matcher||'*')})));break
     case '/agents':print([...new Set([...agents,...o.agentDefinitions.keys()])]);break
     case '/skills':print(skillList(o.skills));break
-    case '/compact':
+    case '/compact':{
+      const before=s.messages.length
       loop.controller=new AbortController()
-      try{await loop.compact(undefined,{signal:loop.controller.signal},true,arg);print('Compacted')}
+      try{await loop.compact(undefined,{signal:loop.controller.signal},true,arg);print('Compacted '+before+' → '+s.messages.length+' messages')}
       finally{loop.controller=undefined}
       break
-    case '/rewind':print(s.rewind(o.roots,arg?Number(arg):1));break
+    }
+    case '/rewind':
+      if(o.mode==='plan'||o.readonly)throw Error('Denied: read-only mode')
+      print(s.rewind(o.roots,arg?Number(arg):1));break
     default:return false
   }
   return true

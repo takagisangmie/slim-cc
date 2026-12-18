@@ -1,0 +1,181 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import {createInterface,emitKeypressEvents} from 'node:readline'
+import {PassThrough} from 'node:stream'
+import {canonical,inside} from './shared.ts'
+import {redact} from './guardrails.ts'
+
+const commands={
+  help:'Show local commands and keys',status:'Show session and mode',context:'Estimate context and list active tools',
+  usage:'Show raw token usage',cost:'Show cost and cache hits',model:'[name] Show or change model',
+  permissions:'[mode] Show or change permissions',plan:'Enter read-only mode. Use /permissions default to exit',
+  login:'Configure credentials',config:'View or update provider settings',init:'Create CLAUDE.md',
+  memory:'Show loaded instructions',diff:'Show tracked file changes',rewind:'[N] Restore N turns and files',
+  clear:'Clear conversation',history:'Show recent prompts',branches:'List project sessions and forks',
+  fork:'Continue in a new session',export:'[path.md|path.json] Save a redacted transcript',
+  mcp:'[resources|prompts [server] | read server URI] Browse MCP servers',hooks:'List configured hooks',
+  agents:'List agents',skills:'List custom commands and skills',compact:'[focus] Summarize conversation using the model',
+  retry:'Retry a recently interrupted prompt',exit:'Leave the session'
+}
+export function panel(skills:Map<string,any>){
+  const names=[...new Set([...Object.keys(commands),...skills.keys()])].map(n=>'/'+n)
+  const help=[...Object.entries(commands).map(([key,v])=>'/'+key+'  '+v),
+    ...[...skills.keys()].filter(k=>!Object.hasOwn(commands,k)).map(k=>'/'+k+' [args]  Custom skill'),
+    '↑/↓ history and draft • Tab completes /commands and @files • Enter sends pasted text',
+    'Ctrl+C interrupts, twice when idle exits • !command runs locally • say /text sends literal text'].join('\n')
+  function suggest(cmd:string){
+    function distance(name:string){
+      const row=Array.from({length:name.length+1},(_,i)=>i)
+      for(const c of cmd.slice(0,100)){
+        let last=row[0]++
+        for(let j=1;j<row.length;j++){
+          const old=row[j]
+          row[j]=Math.min(old+1,row[j-1]+1,last+Number(c!==name[j-1]))
+          last=old
+        }
+      }
+      return row.at(-1)!
+    }
+    const best=names.map(n=>[n,distance(n)] as const).sort((a,b)=>a[1]-b[1])[0][0]
+    return 'Unknown command '+cmd+'. Did you mean '+best+'? Use say '+cmd+' to send it as text.'
+  }
+  return {help,suggest,names}
+}
+
+export function complete(line:string,cwd:string,names:string[]):[string[],string]{
+  if(/^\/\S*$/.test(line))return [names.filter(n=>n.startsWith(line)),line]
+  const m=line.match(/(?:^|\s)(@(?:"[^"]*|[^\s"]*))$/)
+  if(!m)return [[],line]
+  const prefix=m[1].slice(1).replace(/^"/,'').replaceAll('\\','/')
+  const dir=prefix.slice(0,prefix.lastIndexOf('/')+1)
+  try{
+    const folder=canonical(path.resolve(cwd,dir))
+    if(!inside(cwd,folder)||inside(path.join(cwd,'.clone'),folder))return [[],m[1]]
+    const hits=fs.readdirSync(folder,{withFileTypes:true})
+      .filter(e=>!e.isSymbolicLink()&&!/^(?:\.clone|\.git)$/i.test(e.name)&&!/["\x00-\x1f]/.test(e.name))
+      .map(e=>dir+e.name+(e.isDirectory()?'/':'')).filter(v=>v.startsWith(prefix))
+      .map(v=>/\s/.test(v)?'@"'+v+(v.endsWith('/')?'':'"'):'@'+v)
+    return [hits,m[1]]
+  }catch{return [[],m[1]]}
+}
+
+// Parse markers before readline sees any embedded Enter keys, including split
+// markers and CRLF split across input buffers. An incomplete paste never runs.
+export function pasteDecoder(keys:(s:string)=>void,insert:(s:string)=>void){
+  const start='\x1b[200~',end='\x1b[201~'
+  let pending='',inside=false,body=''
+  return (chunk:string)=>{
+    pending+=chunk
+    while(pending){
+      const marker=inside?end:start
+      const i=pending.indexOf(marker)
+      if(i<0){
+        let tail=marker.length-1
+        while(tail&&!pending.endsWith(marker.slice(0,tail)))tail--
+        const part=pending.slice(0,pending.length-tail)
+        if(inside)body+=part
+        else if(part)keys(part)
+        pending=pending.slice(part.length)
+        return
+      }
+      const part=pending.slice(0,i)
+      pending=pending.slice(i+marker.length)
+      if(inside){insert((body+part).replace(/\r\n?/g,'\n'));body=''}
+      else if(part)keys(part)
+      inside=!inside
+    }
+  }
+}
+
+export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input:any=process.stdin,output:any=process.stdout){
+  const raw=new PassThrough(),dummy=new PassThrough()
+  const rl=createInterface({input:dummy,output,terminal:true,historySize:200})
+  let entered:string|undefined
+  const history:string[]=[]
+  let index=-1,draft='',closed=false,remember=false
+  let pending:((value?:string)=>void)|undefined
+  const queued:string[]=[]
+  const replace=(value:string,cursor=value.length)=>{
+    rl.line=value
+    rl.cursor=cursor
+    if(process.env.TERM==='dumb')output.write('\r\x1b[2K'+rl.getPrompt()+value)
+    else rl.prompt(true)
+  }
+  rl.on('history',h=>h.splice(0)) // Never put approval input or secrets into readline history.
+  rl.on('line',value=>{
+    value=entered??value
+    entered=undefined
+    index=-1;draft=''
+    if(pending)pending(value)
+    else queued.push(value)
+  })
+  rl.on('SIGINT',interrupt)
+  emitKeypressEvents(raw)
+  raw.on('keypress',(str,key)=>{
+    if(!key||closed)return
+    if(key.name==='return'||key.name==='enter'){
+      // Node's history manager can reverse embedded lines. Capture the draft
+      // before submission and let readline commit only an empty placeholder.
+      entered=rl.line
+      rl.line='';rl.cursor=0
+      rl.write(str,key)
+    }else if(key.name==='tab'&&remember){
+      const [hits,word]=complete(rl.line.slice(0,rl.cursor),cwd,names)
+      if(hits.length===1){
+        const start=rl.cursor-word.length
+        replace(rl.line.slice(0,start)+hits[0]+rl.line.slice(rl.cursor),start+hits[0].length)
+      }else if(hits.length){
+        output.write('\r\n'+hits.slice(0,30).join('  ')+'\r\n')
+        replace(rl.line,rl.cursor)
+      }
+    }else if(key.name==='up'||key.name==='down'){
+      if(!remember)return
+      if(index<0)draft=rl.line
+      index=Math.max(-1,Math.min(history.length-1,index+(key.name==='up'?1:-1)))
+      replace(index<0?draft:history[index])
+    }else rl.write(str,key)
+  })
+  const feed=pasteDecoder(v=>raw.write(v),v=>{
+    // Keep tabs and line breaks, but never emit terminal control sequences.
+    v=v.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,'')
+    replace(rl.line.slice(0,rl.cursor)+v+rl.line.slice(rl.cursor),rl.cursor+v.length)
+  })
+  const wasRaw=!!input.isRaw
+  function close(){
+    if(closed)return
+    closed=true
+    pending?.()
+    input.off('data',feed).off('end',close)
+    input.setRawMode(wasRaw)
+    input.pause()
+    output.write('\x1b[?2004l')
+    raw.destroy();rl.close()
+  }
+  rl.on('close',close)
+  input.setRawMode(true)
+  output.write('\x1b[?2004h')
+  input.setEncoding('utf8').on('data',feed).once('end',close)
+  function question(label:string,signal:AbortSignal,main=false){
+    if(pending)throw Error('Another prompt is active')
+    remember=main
+    return new Promise<string>((resolve,reject)=>{
+      const abort=()=>{replace('');pending?.()}
+      pending=value=>{
+        signal.removeEventListener('abort',abort)
+        pending=undefined
+        remember=false
+        if(value===undefined)return reject(signal.reason??Error('End of input'))
+        if(main&&value.trim()&&redact(value)===value&&!/(?:^\s*\/(?:login|config)\b|api[_-]?key|authorization|bearer\s|sk-)/im.test(value)&&value!==history[0]){
+          history.unshift(value)
+          if(history.length>200)history.pop()
+        }
+        resolve(value)
+      }
+      if(queued.length)return pending(queued.shift())
+      if(closed||signal.aborted)return pending()
+      signal.addEventListener('abort',abort,{once:true})
+      rl.setPrompt(label);rl.prompt(true)
+    })
+  }
+  return {question,close,refresh:()=>rl.prompt(true)}
+}

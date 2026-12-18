@@ -7,6 +7,18 @@ import {canonical,inside,omitImage,line,read,save,sha,type Message} from './shar
 function rows(file:string){
   return read(file).split('\n').filter(Boolean).map(s=>JSON.parse(s))
 }
+export function sessions(cwd:string){
+  const root=path.join(canonical(cwd),'.clone'),index=path.join(root,'resume-head.jsonl')
+  if(canonical(index)!==index)throw Error('unsafe session index')
+  const latest=new Map<string,any>()
+  for(const {id,at,mode,model,parent} of rows(index)){
+    if(!/^[a-f0-9-]{36}$/.test(id)||!Number.isFinite(at))continue
+    latest.delete(id)
+    latest.set(id,{id,at:new Date(at).toISOString(),mode:mode||'default',model,parent})
+  }
+  return [...latest.values()].reverse().filter(r=>fs.existsSync(path.join(root,r.id,'history.jsonl')))
+}
+
 export class Session {
   id:string
   root:string
@@ -17,19 +29,27 @@ export class Session {
   discoveredTools=new Set<string>()
   checkpoints:any[]=[]
   active=false
+  state:{mode?:string,model?:string,parent?:string}={}
+  resumed=false
+  child=false
   readFileState=new Map<string,any>()
   constructor(opts:any={}){
     this.cwd=canonical(opts.cwd||process.cwd())
     this.root=path.join(this.cwd,'.clone')
     if(canonical(this.root)!==this.root)throw Error('unsafe state path')
     this.persistent=!opts.noSessionPersistence
-    const id=opts.resume||(opts.continue?rows(path.join(this.root,'resume-head.jsonl')).at(-1)?.id:null)
-    if(opts.continue&&!id)throw Error('No session to continue')
+    this.child=!!opts.depth
+    const id=opts.resume||(opts.continue||opts.forkSession?sessions(this.cwd)[0]?.id:null)
+    if((opts.continue||opts.forkSession)&&!id)throw Error('No session to continue')
     if(id){
       if(!/^[a-f0-9-]{36}$/.test(id))throw Error('invalid session id')
-      const history=rows(path.join(this.root,id,'history.jsonl'))
+      const file=path.join(this.root,id,'history.jsonl')
+      if(canonical(file)!==file)throw Error('unsafe history path')
+      this.resumed=true
+      const history=rows(file)
       if(!history.length)throw Error('unknown session')
       for(const r of history){
+        if(r.type==='state')this.state={mode:r.mode,model:r.model,parent:r.parent}
         if(r.type==='reset')this.messages=r.messages
         if(r.type==='append')this.messages.push(...r.messages)
         if(!opts.forkSession){
@@ -44,14 +64,28 @@ export class Session {
         if(r.tools)this.discoveredTools=new Set(r.tools)
       }
     }
-    this.id=id&&!opts.forkSession?id:randomUUID()
+    this.id=id||randomUUID()
     this.dir=path.join(this.root,this.id)
-    if(opts.forkSession&&id)this.reset(this.messages)
+    if(opts.forkSession&&id)this.branch(id)
+  }
+  branch(parent=this.id){
+    this.id=randomUUID()
+    this.dir=path.join(this.root,this.id)
+    this.state={...this.state,parent}
+    this.checkpoints=[]
+    this.readFileState.clear()
+    this.record({type:'state',...this.state})
+    this.reset(this.messages.slice())
+  }
+  saveState(mode:string,model:string){
+    if(mode===this.state.mode&&model===this.state.model)return
+    this.state={...this.state,mode,model}
+    this.record({type:'state',...this.state})
   }
   record(r:any){
     if(!this.persistent)return
     save(path.join(this.dir,'history.jsonl'),JSON.stringify(r,omitImage)+'\n',true)
-    line(path.join(this.root,'resume-head.jsonl'),{id:this.id,at:Date.now()})
+    if(!this.child)line(path.join(this.root,'resume-head.jsonl'),{id:this.id,at:Date.now(),...this.state})
   }
   append(...messages:Message[]){
     this.messages.push(...messages)
