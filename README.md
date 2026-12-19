@@ -2,10 +2,10 @@
 
 [English](README.md) | [Simplified Chinese](README.zh-CN.md)
 
-**`slim-cc` (`2.1.351-slim.6`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
+**`slim-cc` (`2.1.351-slim.7`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
 
 > Part of the `slim-*` clean-room coding agent family
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.6` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.7` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
 > - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.6` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
 > - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.5` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
 
@@ -63,9 +63,9 @@ Tool hooks accept regular expression matchers on `PreToolUse`, `PostToolUse` and
 - Use `--effort low|medium|high|max` or `CLAUDE_EFFORT` to request reasoning effort. When unspecified the client omits that field. For example, run `slim-cc -p --effort high --json-schema result.json "Summarize the tests"`. The schema can also be inline JSON. The client requests one correction if validation fails, then exits nonzero on a second failure. JSON output includes `structured_output`. The built-in validator covers objects, arrays, primitives, common bounds, patterns, enums, alternatives and local references. Unsupported keywords produce an error.
 - Interactive terminals color tool progress and diffs. Set `NO_COLOR` to disable coloring. Pipes and JSON output stay plain. Ctrl+C interrupts the active request or foreground command. Press Ctrl+C twice at an idle prompt or type `/exit` to quit.
 
-## Output limits and prompt caching in 2.1.351-slim.6
+## Output limits and prompt caching in 2.1.351-slim.7
 
-Both providers default to **32,768 output tokens** per model turn. Choose a positive integer within your model's output limit. The CLI flag `--max-tokens 20000` takes precedence over `CLAUDE_MAX_TOKENS`, followed by the `maxTokens` field in `--settings` (for example, `{"maxTokens":20000}`).
+Both providers default to a **500,000-token context window** (overridable via `--context-window N` or `CLAUDE_CONTEXT_WINDOW`) and **131,072 output tokens** per model turn. Choose a positive integer within your model's output limit. The CLI flag `--max-tokens 20000` takes precedence over `CLAUDE_MAX_TOKENS`, followed by the `maxTokens` field in `--settings` (for example, `{"maxTokens":20000}`).
 
 Each model HTTP request has a **10-minute timeout** (`600000` ms), including time spent streaming the response. Set `CLAUDE_HTTP_TIMEOUT_MS=900000` to allow 15 minutes per attempt. An explicit `timeout` in `--settings` takes precedence. Values outside the integer range 1–2,147,483,647 ms fall back to 10 minutes.
 
@@ -168,5 +168,5 @@ Use `node scripts/build-sea.mjs --out PATH` to write only to a custom path. [Git
 
 ## Versioning & Disclaimer
 
-- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.6` tracks upstream `2.1.351`).
+- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.7` tracks upstream `2.1.351`).
 - **Disclaimer**. This is an independent clean-room implementation for research and local API-key usage. **Not affiliated with, endorsed by, or sponsored by Anthropic.** No proprietary binaries, source code, or prompts from any commercial product are included. Licensed under [MIT](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

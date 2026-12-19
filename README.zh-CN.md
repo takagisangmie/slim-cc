@@ -2,10 +2,10 @@
 
 [英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.351-slim.6`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.351-slim.7`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
 > 隶属 `slim-*` 洁净室精简编码代理家族
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.6` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.7` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
 > - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.6` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
 > - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.5` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
@@ -63,9 +63,9 @@ Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选�
 - 使用 `--effort low|medium|high|max` 或 `CLAUDE_EFFORT` 指定推理强度，未设置时省略该字段。可运行 `slim-cc -p --effort high --json-schema result.json "总结测试结果"`，也可直接传入 JSON。首次校验失败会要求模型纠正一次，再次失败则以非零状态退出。JSON 输出含 `structured_output`。内置校验器支持对象、数组、基础类型、常用范围约束、正则、枚举、组合条件和本地引用，不支持的关键字会明确报错。
 - 交互终端为工具进度和差异着色，设置 `NO_COLOR` 即可关闭。管道与 JSON 输出自动禁用颜色。按 Ctrl+C 可中断当前请求或前台命令，空闲提示符下连按两次 Ctrl+C 或输入 `/exit` 退出。
 
-## 2.1.351-slim.6 的输出上限与提示词缓存
+## 2.1.351-slim.7 的上下文、输出上限与提示词缓存
 
-两种协议每轮默认最多输出 **32,768 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
+两种协议默认配置 **500,000 词元上下文窗口**（支持 `--context-window N` 或 `CLAUDE_CONTEXT_WINDOW` 覆盖）以及每轮最多输出 **131,072 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
 
 两种协议的模型 HTTP 请求默认在 **10 分钟**（`600000` 毫秒）后超时，计时包含流式响应的接收时间。将环境变量设为 `CLAUDE_HTTP_TIMEOUT_MS=900000` 可让每次请求最多运行 15 分钟。`--settings` 中显式指定的 `timeout` 优先。超时值须为 1 至 2,147,483,647 之间的整数，单位为毫秒，超出范围时使用默认的 10 分钟。
 
@@ -168,5 +168,5 @@ node --test tests/standalone.test.ts
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.6` 对应上游 `2.1.351`）。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.7` 对应上游 `2.1.351`）。
 - **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

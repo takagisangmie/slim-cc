@@ -66,7 +66,8 @@ export class Loop {
     this.session=new Session(opts)
     const s=this.session
     const extra=extraDirectories(s.cwd,opts)
-    this.o={mode:'default',maxTurns:50,maxBudgetUsd:Infinity,mail:new Map(),...opts,maxTokens,cwd:s.cwd,sessionId:s.id,
+    this.o={mode:'default',maxTurns:200,maxBudgetUsd:Infinity,mail:new Map(),...opts,maxTokens,
+      contextWindow:positive(opts.contextWindow??process.env.CLAUDE_CONTEXT_WINDOW,500000),cwd:s.cwd,sessionId:s.id,
       addDir:extra,roots:[s.cwd,...extra]}
     if(s.resumed&&modes.includes(s.state.mode)){
       if(explicit.mode)this.overrides.push('mode')
@@ -386,7 +387,7 @@ export class Loop {
         await this.hook('Stop',{last_assistant_message:result})
         return result
       }
-      const W=o.effectiveWindow??((o.contextWindow||200000)-reserve(o.maxTokens))
+      const W=o.effectiveWindow??((o.contextWindow||500000)-reserve(o.maxTokens))
       for(let step=0;step<o.maxTurns;step++){
         this.turns++
         this.check()

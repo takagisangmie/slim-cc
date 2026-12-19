@@ -28,7 +28,7 @@ export function settingsFor(cwd:string,explicit:any={}){
     seen.add(file)
     const layer=config(file)
     // Never turn project settings into arbitrary CLI options or a credential endpoint.
-    for(const key of ['model','effort','maxTokens','timeout','autoMemory','worktree','sandbox','maxTurns','autoCompactWindow']){
+    for(const key of ['model','effort','maxTokens','contextWindow','timeout','autoMemory','worktree','sandbox','maxTurns','autoCompactWindow']){
       if(Object.hasOwn(layer,key))settings[key]=layer[key]
     }
     if(layer.effortLevel)settings.effort=layer.effortLevel

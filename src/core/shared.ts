@@ -40,7 +40,7 @@ export function effortLevel(value:any=process.env.CLAUDE_EFFORT){
   if(value!==undefined&&!['low','medium','high','max'].includes(value))throw Error('Invalid --effort / CLAUDE_EFFORT (low, medium, high or max)')
   return value
 }
-export function outputLimit(value:unknown=process.env.CLAUDE_MAX_TOKENS??32768){
+export function outputLimit(value:unknown=process.env.CLAUDE_MAX_TOKENS??131072){
   const n=typeof value==='string'&&/^\d+$/.test(value)?Number(value):value
   if(typeof n!=='number'||!Number.isSafeInteger(n)||n<=0)
     throw Error('Invalid --max-tokens / CLAUDE_MAX_TOKENS / maxTokens (expected a positive integer)')

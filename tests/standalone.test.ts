@@ -48,7 +48,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.351-slim.6')
+  assert.equal(meta('--version'),'2.1.351-slim.7')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
 })
@@ -64,7 +64,7 @@ test('bare executable continues a limited response and moves the user breakpoint
   const result=await runBinary(bin,cwd,environment(o),'finish',{},()=>false,()=>{})
   assert.equal(result.result,'done')
   assert.equal(result.num_turns,2)
-  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[32768,32768])
+  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[131072,131072])
   const [a,b]=o.requests.map(r=>r.body)
   assert.deepEqual(a.system,b.system)
   assert.deepEqual(a.tools,b.tools)
@@ -126,7 +126,9 @@ test('real EXE stream-json: stale edit, native search, native shell spill, isola
   assert.deepEqual(rest,['中文回读'])
   assert.equal(large.output.length,30000)
   assert.equal(large.truncated,true)
-  assert.ok(!large.output.includes('FINAL-CODE-7359'))
+  assert.ok(large.output.includes('record-1'))
+  assert.ok(large.output.includes('middle truncated'))
+  assert.ok(large.output.includes('FINAL-CODE-7359'))
   assert.match(fs.readFileSync(large.persistedOutputPath,'utf8'),/FINAL-CODE-7359/)
   assert.ok(get('Read').some(r=>r.file===large.persistedOutputPath&&r.content.includes('FINAL-CODE-7359')))
   const [kept,removed]=get('Agent')

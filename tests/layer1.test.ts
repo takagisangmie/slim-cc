@@ -67,7 +67,7 @@ test('Messages path, headers and SSE text, thinking, tool input and usage',async
   assert.equal(headers['x-api-key'],opts.apiKey)
   assert.equal(headers['anthropic-version'],'2023-06-01')
   assert.equal(body.model,opts.model)
-  assert.equal(body.max_tokens,32768)
+  assert.equal(body.max_tokens,131072)
 })
 test('missing start and incomplete blocks each trigger one JSON retry',async t=>{
   for(const events of [frames(ok).slice(1),frames(ok).slice(0,3)]){
@@ -1064,7 +1064,7 @@ test('model HTTP deadlines cover active SSE streams and preserve caller cancella
   }
 })
 
-test('output token limit precedence is CLI, environment, settings, then 32768',async t=>{
+test('output token limit precedence is CLI, environment, settings, then 131072',async t=>{
   const cwd=tmp(t),o=await mock(t,ok,ok,ok,ok)
   const args=['-p','check','--no-session-persistence']
   const settings=['--settings','{"maxTokens":12000}']
@@ -1073,7 +1073,7 @@ test('output token limit precedence is CLI, environment, settings, then 32768',a
   await cli(cwd,o,[...args,...settings])
   await cli(cwd,{...o,env},[...args,...settings])
   await cli(cwd,{...o,env},[...args,'--max-tokens','20000',...settings])
-  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[32768,12000,15000,20000])
+  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[131072,12000,15000,20000])
   for(const v of ['0','-2','2.1','1e3','9007199254740992']){
     await assert.rejects(cli(cwd,o,[...args,'--max-tokens',v]),/positive integer/)
   }
@@ -1166,7 +1166,7 @@ test('OpenAI length cutoff preserves recoverable tool errors and respects max_to
   const p=new OpenAICompat({...o,maxTokens:5000})
   await p.send({})
   await p.send({max_tokens:6000})
-  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[32768,32768,5000,6000])
+  assert.deepEqual(o.requests.map(r=>r.body.max_tokens),[131072,131072,5000,6000])
   assert.ok(o.requests.every(r=>r.body.stream&&!JSON.stringify(r.body).includes('"cache_control"')))
 })
 

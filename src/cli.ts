@@ -15,11 +15,11 @@ import {loadSchema} from './core/schema.ts'
 import {Loop} from './core/loop.ts'
 import {modes} from './core/permissions.ts'
 import {redact,protectKey,safeJSON} from './core/guardrails.ts'
-import {readConfig,save,tokens,outputLimit,effortLevel} from './core/shared.ts'
+import {readConfig,save,tokens,outputLimit,effortLevel,positive} from './core/shared.ts'
 import {streamImage} from './tools/files.ts'
 import {agents,worktree} from './tools/tasks.ts'
 
-const version='2.1.351-slim.6'
+const version='2.1.351-slim.7'
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai --api-key KEY --base-url URL --model NAME',
@@ -28,7 +28,7 @@ const help=[
  'doctor | agents | mcp add <name> <command|url> [args...] | mcp list | mcp remove <name>',
  '--version --help -p --print --input-format text|stream-json --output-format text|json|stream-json',
  '--model NAME --mode, --permission-mode '+modes.join('|'),
- '--max-tokens N --max-turns N --max-budget-usd USD --add-dir PATH (repeatable) --system-prompt TEXT',
+ '--max-tokens N --context-window N --max-turns N --max-budget-usd USD --add-dir PATH (repeatable) --system-prompt TEXT',
  '--append-system-prompt TEXT --continue --resume ID --fork-session --no-session-persistence --settings JSON|PATH',
  '/login /config /<skill-name> [args] /status /context /usage /model /permissions /plan /retry /exit',
  '/init /memory /diff /clear /cost /mcp /hooks /agents /skills /compact [focus] /rewind [N] @file !command'
@@ -70,8 +70,8 @@ function parse(argv:string[]){
     else if(key==='agents')opts.agents=JSON.parse(v)
     else if(key==='addDir')(opts.addDir??=[]).push(v)
     else if(key==='permissionMode')opts.mode=v
-    else if(['maxTurns','maxBudgetUsd'].includes(key)){
-      if(!Number.isFinite(+v)||+v<0||key==='maxTurns'&&!Number.isInteger(+v))throw Error('Invalid '+arg)
+    else if(['maxTurns','maxBudgetUsd','contextWindow'].includes(key)){
+      if(!Number.isFinite(+v)||+v<0||['maxTurns','contextWindow'].includes(key)&&(!Number.isInteger(+v)||key==='contextWindow'&&+v<=0))throw Error('Invalid '+arg)
       opts[key]=+v
     }else if(['provider','apiKey','effort','model','mode','systemPrompt','appendSystemPrompt','resume','inputFormat','outputFormat'].includes(key))opts[key]=v
     else throw Error('Unknown option '+arg)
@@ -81,6 +81,7 @@ function parse(argv:string[]){
   if(o.jsonSchema!==undefined&&!o.print)throw Error('--json-schema requires -p')
   o.effort=effortLevel(opts.effort??process.env.CLAUDE_EFFORT??o.effort)
   o.maxTokens=outputLimit(opts.maxTokens??process.env.CLAUDE_MAX_TOKENS??o.maxTokens)
+  o.contextWindow=positive(opts.contextWindow??process.env.CLAUDE_CONTEXT_WINDOW??o.contextWindow,500000)
   if(!['text','stream-json'].includes(o.inputFormat)||!['text','json','stream-json'].includes(o.outputFormat))throw Error('Invalid format')
   return {o,prompt:words.join(' ')}
 }

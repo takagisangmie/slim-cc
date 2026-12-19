@@ -85,8 +85,11 @@ export class Jobs {
     const child=spawn(interpreter,args,
       {cwd:s.cwd,env:childEnv(),windowsHide:true,detached:!win,stdio:['ignore','pipe','pipe']})
     const file=path.join(s.dir,'tool-results',id+'.txt')
-    let preview='',size=0,timedOut=false,spilled=false,problem:any,stopped=false
-    const progress=()=>({task_id:id,status:'running',output:preview,truncated:spilled,...(spilled?{persistedOutputPath:file}:{})})
+    const marker='\n[... middle truncated; full output saved to file ...]\n'
+    const usable=Math.max(0,l.length-marker.length),headLimit=Math.floor(usable/2),tailLimit=usable-headLimit
+    let raw='',preview='',tail='',size=0,timedOut=false,spilled=false,problem:any,stopped=false
+    const formatPreview=()=>!spilled?raw:preview+marker+tail
+    const progress=()=>({task_id:id,status:'running',output:formatPreview(),truncated:spilled,...(spilled?{persistedOutputPath:file}:{})})
     const done=new Promise<any>((resolve,reject)=>{
       const stop=()=>killTree(child)
       const timer=setTimeout(()=>{timedOut=true;stop()},Math.min(l.max,positive(input.timeout,l.timeout)))
@@ -95,9 +98,11 @@ export class Jobs {
         stream.setEncoding('utf8')
         stream.on('data',(data:string)=>{
           try{
-            if(!spilled&&size+data.length>l.length){save(file,preview);spilled=true}
+            if(!spilled&&size+data.length>l.length){save(file,raw);raw='';spilled=true}
             if(spilled)save(file,data,true)
-            if(size<l.length)preview+=data.slice(0,l.length-size)
+            else raw+=data
+            if(size<headLimit)preview+=data.slice(0,headLimit-size)
+            if(tailLimit>0)tail=(tail+data).slice(-tailLimit)
             size+=data.length
           }catch(e){problem=e;stop()}
         })
@@ -107,7 +112,7 @@ export class Jobs {
         clearTimeout(timer)
         signal?.removeEventListener('abort',stop)
         this.active.delete(id)
-        const result={id,task_id:id,status:stopped?'stopped':timedOut?'timed_out':code===0?'completed':'failed',code,shell:kind,interpreter,timedOut,output:preview,truncated:spilled,
+        const result={id,task_id:id,status:stopped?'stopped':timedOut?'timed_out':code===0?'completed':'failed',code,shell:kind,interpreter,timedOut,output:formatPreview(),truncated:spilled,
           ...(kind==='cmd'?{diagnostic:'PowerShell is unavailable. Using cmd.exe syntax.'}:{}),
           ...(spilled?{persistedOutputPath:file,persistedOutputSize:fs.statSync(file).size,hint:'Use Read with offset and limit to inspect the full output.'}:{})}
         if(input.run_in_background)this.completed.set(id,problem?{error:problem.message}:result)
