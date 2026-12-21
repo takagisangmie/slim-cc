@@ -2,14 +2,79 @@ import {execFileSync} from 'node:child_process'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import fs from 'node:fs'
-import {childEnv,canonical,inside,executable} from '../core/shared.ts'
+import {childEnv,canonical,inside,executable,save,line} from '../core/shared.ts'
 
 export const agents=['general-purpose','Explore','Plan','fork']
+const reservedTeammates=new Set(['main','team-lead','user','system'])
+export class TeamStore {
+  root:string
+  teams=new Map<string,any>()
+  activeTeam?:string
+  constructor(root:string){this.root=root}
+  configPath(teamName:string){
+    if(!/^[a-zA-Z0-9_-]{1,64}$/.test(teamName))throw Error('Invalid team_name')
+    return path.join(this.root,'teams',teamName,'config.json')
+  }
+  inboxPath(teamName:string,recipient:string){
+    const safe=recipient.replace(/[^a-zA-Z0-9_.-]/g,'_')
+    return path.join(this.root,'teams',teamName,'inboxes',safe+'.jsonl')
+  }
+  create(i:any){
+    const name=i.team_name
+    const cfgPath=this.configPath(name)
+    if(this.teams.has(name))return this.teams.get(name)
+    const team={name,team_name:name,description:i.description||'',leadAgentId:'team-lead',createdAt:new Date().toISOString(),members:[] as any[]}
+    this.teams.set(name,team)
+    this.activeTeam=name
+    save(cfgPath,JSON.stringify(team,null,2)+'\n')
+    return team
+  }
+  ensure(name:string){
+    return this.teams.get(name)||this.create({team_name:name})
+  }
+  addMember(teamName:string,requestedName:string,info:any){
+    if(reservedTeammates.has(requestedName.toLowerCase()))
+      throw Error('That teammate name is a reserved name ("main", "team-lead", "user" or "system")')
+    const team=this.ensure(teamName)
+    let finalName=requestedName.replaceAll('@','-')
+    if(team.members.some((m:any)=>m.name===finalName)){
+      let n=2
+      while(team.members.some((m:any)=>m.name===finalName+'-'+n))n++
+      finalName=finalName+'-'+n
+    }
+    const member={name:finalName,teammate_id:finalName+'@'+teamName,...info}
+    team.members.push(member)
+    save(this.configPath(teamName),JSON.stringify(team,null,2)+'\n')
+    return member
+  }
+  updateMember(teamName:string,name:string,patch:any){
+    const team=this.teams.get(teamName)
+    if(!team)return
+    const m=team.members.find((x:any)=>x.name===name)
+    if(m){Object.assign(m,patch);save(this.configPath(teamName),JSON.stringify(team,null,2)+'\n')}
+  }
+  writeInbox(teamName:string,recipient:string,msg:any){
+    line(this.inboxPath(teamName,recipient),{...msg,at:new Date().toISOString()})
+  }
+  delete(teamName?:string){
+    const name=teamName||this.activeTeam
+    if(!name||!this.teams.has(name))throw Error('No active team to delete')
+    this.teams.delete(name)
+    if(this.activeTeam===name)this.activeTeam=undefined
+    const dir=path.join(this.root,'teams',name)
+    if(fs.existsSync(dir))fs.rmSync(dir,{recursive:true,force:true,maxRetries:4})
+    return {deleted:true,team_name:name}
+  }
+}
 export class TaskGraph {
   tasks=new Map<string,any>()
   todos:any[]=[]
   run(name:string,i:any){
-    if(name==='TodoWrite')return this.todos=i.todos
+    if(name==='TodoWrite'){
+      const oldTodos=this.todos
+      this.todos=i.todos
+      return {oldTodos,newTodos:this.todos}
+    }
     if(name==='TaskList')return [...this.tasks.values()]
     const create=name==='TaskCreate'
     const id=create?String(this.tasks.size+1):i.taskId
@@ -17,6 +82,13 @@ export class TaskGraph {
     if(!t)throw Error('Unknown task')
     if(name==='TaskGet')return t
     const graph=structuredClone(this.tasks)
+    if(name==='TaskUpdate'&&i.status==='deleted'){
+      for(const ref of t.blocks)if(graph.has(ref))graph.get(ref).blockedBy=graph.get(ref).blockedBy.filter((x:string)=>x!==id)
+      for(const ref of t.blockedBy)if(graph.has(ref))graph.get(ref).blocks=graph.get(ref).blocks.filter((x:string)=>x!==id)
+      graph.delete(id)
+      this.tasks=graph
+      return {...t,status:'deleted'}
+    }
     const next={...t,...i,id}
     graph.set(id,next)
     for(const [key,other,add] of [['blocks','blockedBy','addBlocks'],['blockedBy','blocks','addBlockedBy']]){

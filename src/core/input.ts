@@ -6,16 +6,37 @@ import {canonical,inside} from './shared.ts'
 import {redact} from './guardrails.ts'
 
 const commands={
-  help:'Show local commands and keys',status:'Show session and mode',context:'Estimate context and list active tools',
-  usage:'Show raw token usage',cost:'Show cost and cache hits',model:'[name] Show or change model',
-  permissions:'[mode] Show or change permissions',plan:'Enter read-only mode. Use /permissions default to exit',
-  login:'Configure credentials',config:'View or update provider settings',init:'Create CLAUDE.md',
-  memory:'Show loaded instructions',diff:'Show tracked file changes',rewind:'[N] Restore N turns and files',
-  clear:'Clear conversation',history:'Show recent prompts',branches:'List project sessions and forks',
-  fork:'Continue in a new session',export:'[path.md|path.json] Save a redacted transcript',
+  help:'Show local commands and keys',status:'Show session and mode',doctor:'Inspect runtime, auth, tools, plugins, and servers',
+  context:'Estimate context and list active tools',usage:'Show raw token usage',cost:'Show cost and cache hits',
+  stats:'Show combined token usage, cost, and turns',model:'[name] Show or change model',
+  effort:'[low|medium|high|xhigh|max|auto|unset] Show or set reasoning effort',fast:'[on|off] Show or toggle fast mode',
+  permissions:'[mode] Show or change permissions',allowedTools:'[add|remove <rule>] View or edit allowed/denied tool rules',
+  'allowed-tools':'[add|remove <rule>] View or edit allowed/denied tool rules',
+  autocompact:'[auto|<tokens>] View or set auto-compaction threshold',
+  plan:'Enter read-only mode. Use /permissions default to exit',
+  login:'Configure credentials',config:'View or update provider settings',theme:'[name] View or set UI theme',
+  vim:'[on|off] View or toggle vim input mode',debug:'[filter] Toggle or inspect diagnostics',
+  init:'Create CLAUDE.md',memory:'Show loaded instructions',diff:'Show tracked file changes',
+  rewind:'[N] Restore N turns and files',clear:'Clear conversation',history:'Show recent prompts',
+  branches:'List project sessions and forks',resume:'[id|name] List or resume a saved session',
+  rename:'<name> Set current session name',fork:'Continue in a new session',
+  'export':'[path.md|path.json] Save a redacted transcript',copy:'[N] Copy Nth-last response to clipboard',
+  'add-dir':'<path> Add an accessible root directory',cd:'<path> Change active working directory',
   mcp:'[resources|prompts [server] | read server URI] Browse MCP servers',hooks:'List configured hooks',
-  agents:'List agents',skills:'List custom commands and skills',compact:'[focus] Summarize conversation using the model',
-  retry:'Retry a recently interrupted prompt',exit:'Leave the session'
+  agents:'List agents',skills:'List custom commands and skills',
+  plugin:'[list|enable|disable|validate|init|install|uninstall|reload] Manage plugins',
+  'reload-plugins':'Reload plugins, skills, agents, hooks, and MCP servers',
+  todos:'Show tracked todo items',tasks:'Show background jobs, tasks, teammates, and schedules',
+  loop:'[interval] <prompt> Schedule recurring prompt or immediate loop turn',
+  schedule:'[list|delete <id>] Inspect or cancel scheduled cron tasks',
+  btw:'<question> Ask an ephemeral side question without mutating history',
+  review:'[target] Built-in skill: thorough code review',
+  'security-review':'[target] Built-in skill: security audit',
+  simplify:'[target] Built-in skill: simplify and clean up changes',
+  verify:'[target] Built-in skill: run verification checks',
+  batch:'<instruction> Built-in skill: batched parallel edits',
+  compact:'[focus] Summarize conversation using the model',
+  retry:'Retry a recently interrupted prompt',exit:'Leave the session',quit:'Leave the session'
 }
 export function panel(skills:Map<string,any>){
   const names=[...new Set([...Object.keys(commands),...skills.keys()])].map(n=>'/'+n)

@@ -77,13 +77,14 @@ export function extraDirectories(cwd:string,opts:any){
   if(values.some(list=>!Array.isArray(list)||list.some(v=>typeof v!=='string'||!v.trim())))throw Error('Invalid additional directories')
   return [...new Set<string>(values.flat().map(v=>canonical(path.resolve(cwd,v))))].filter(dir=>dir!==cwd)
 }
-export function discoverSkills(cwd:string,extra:string[]=[]){
+export function discoverSkills(cwd:string,extra:string[]=[],pluginRoots:string[]=[],safeMode=false){
+  if(safeMode)return new Map<string,any>()
   const found=new Map<string,any>()
   const main=mainProject(cwd)
   const override=process.env.CLAUDE_SKILLS_DIR
   const globals=globalDirs()
   const projects=main?[main,...extra,cwd]:[...extra,cwd]
-  const roots=[...globals,...projects.map(base=>path.join(base,'.claude'))]
+  const roots=[...pluginRoots,...globals,...projects.map(base=>path.join(base,'.claude'))]
   function add(file:string,fallback:string){
     if(!valid(file))return
     const meta=skillHeader(file),name=meta.name||fallback
@@ -107,8 +108,9 @@ export function loadSkill(skills:Map<string,any>,name:string,args=''){
   return body.trim().replace(/\$\{CLAUDE_SKILL_DIR\}|\$ARGUMENTS/g,token=>token==='$ARGUMENTS'?args:path.dirname(skill.path))
 }
 
-export function discoverAgents(cwd:string,inline:any={},extra:string[]=[]){
+export function discoverAgents(cwd:string,inline:any={},extra:string[]=[],pluginAgentRoots:string[]=[],safeMode=false){
   const found=new Map<string,any>()
+  if(safeMode)return found
   function add(name:string,data:any){
     if(!validName(name)||!data||typeof data!=='object')throw Error('Invalid agent definition')
     const tools=typeof data.tools==='string'?data.tools.split(/[,\s]+/).filter(Boolean):data.tools
@@ -116,6 +118,13 @@ export function discoverAgents(cwd:string,inline:any={},extra:string[]=[]){
     if(data.autoCompactWindow!==undefined&&(!Number.isSafeInteger(data.autoCompactWindow)||data.autoCompactWindow<=0))throw Error('Invalid autoCompactWindow')
     if(data.isolation&&data.isolation!=='worktree')throw Error('Invalid agent isolation')
     found.set(name,{...data,name,tools})
+  }
+  for(const dir of pluginAgentRoots){
+    for(const e of entries(dir)){
+      if(!e.isFile()||!e.name.endsWith('.md'))continue
+      const {meta,body}=frontmatter(read(path.join(dir,e.name)))
+      add(meta.name||e.name.slice(0,-3),{...meta,prompt:body.trim()})
+    }
   }
   for(const root of [...globalDirs(),...[...extra,cwd].map(base=>path.join(base,'.claude'))]){
     const dir=path.join(root,'agents')

@@ -2,10 +2,10 @@
 
 [英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.351-slim.7`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.351-slim.9`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
 > 隶属 `slim-*` 洁净室精简编码代理家族
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.7` · Node 24 单文件 · 零遥测 · 技能 · 自定义后台子代理 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.9` · Node 24 单文件 · 零遥测 · Agent Teams · 插件 · Cron · LSP · 技能 · 钩子 · 工作树）
 > - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.6` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
 > - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.5` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
@@ -13,19 +13,22 @@
 
 ## 核心特性
 
-- **双协议直接接入 API 密钥**
-  - 同时支持 **Anthropic Messages API**（`/v1/messages`，`x-api-key`）与 **OpenAI Chat Completions API**（`/v1/chat/completions`，`Authorization: Bearer`，开箱兼容 OpenAI、DeepSeek、OpenRouter、Ollama、vLLM）。
+- **多协议直接接入 API 密钥**
+  - 同时支持 **Anthropic Messages API**（`/v1/messages`，`x-api-key`）、**OpenAI Chat Completions API**（`/v1/chat/completions`，`Authorization: Bearer`，开箱兼容 OpenAI、DeepSeek、OpenRouter、Ollama、vLLM）与 **OpenAI Responses API**（`/v1/responses`，`Authorization: Bearer`）。
   - 配置优先级：CLI 参数（`--provider`、`--api-key`、`--base-url`、`--model`）→ 环境变量（`ANTHROPIC_*`、`OPENAI_*`、`DEEPSEEK_API_KEY`、`CLAUDE_PROVIDER`）→ 本地持久化凭据（`auth login [--global]` / `/login` / `/config`）。
   - 命令行输出、流式事件、日志与钩子均自动对活跃密钥动态脱敏。**彻底零遥测**：已移除全部遥测/OTLP 导出模块，不会向任何官方服务器上报数据。
 - **跨平台单文件开箱即用**
-  - 基于 Node 24 SEA 将全部 26 个 TypeScript 模块与 6 份提示词资源打入单个可执行文件，零 npm 运行时依赖，无需宿主机安装 Node.js、npm、Python 或 Git。
+  - 基于 Node 24 SEA 将全部 TypeScript 模块与 6 份提示词资源打入单个可执行文件，零 npm 运行时依赖，无需宿主机安装 Node.js、npm、Python 或 Git。
   - **Linux / macOS**：`Bash` 工具直接使用 `/bin/bash`（回退 `/bin/sh`）并通过进程组 `-pid` 回收子进程。`PowerShell` 工具需宿主机安装 `pwsh`。
   - **Windows**：`PowerShell` 工具按 `pwsh` → 系统自带 Windows PowerShell 5.1（UTF-8）→ `cmd.exe` 自动回退。`Bash` 工具需兼容的 Git Bash。
   - 无 Git 时工作树隔离自动回退为过滤后的目录副本（`dircopy`）。
 - **代理引擎（对齐 `2.1.351`）**
   - **代理技能**：从 `.claude/skills/*/SKILL.md`、`~/.claude/skills/*/SKILL.md` 与 `.claude/commands/*.md` 渐进式发现，支持 `Skill` 工具与 `/<skill>` 按需加载，自动展开 `${CLAUDE_SKILL_DIR}` 和 `$ARGUMENTS`。
   - **文件化自定义子代理**：支持 `.claude/agents/*.md`、`~/.claude/agents/*.md` 与 `--agents JSON`，支持 `tools`、`model`、`effort`、`isolation: "worktree"`、`background: true` 及独立 `autoCompactWindow`。
-  - **会话级 `--worktree` / `-w`**（支持 `head`/`fresh`）、**扩展钩子**（`PreToolUse`、`PostToolUse`、`PostToolBatch`、`UserPromptSubmit`、`WorktreeCreate`、`WorktreeRemove`、`PreModelSwitch`、`ConfigChange`、`Stop` + **HTTP 钩子** 与 `CLAUDE_EFFORT` 注入）、**MCP**（标准输入输出与流式 HTTP）、**计划模式**、**两级 `stale_read` 校验**与**自动压缩熔断**。
+  - **Agent Teams 多代理协作**：支持 `TeamCreate`、`TeamDelete`、`ListAgents`、持久化后台队友（`Agent` 传入 `name` + `team_name`）、JSONL 收件箱通信（`SendMessage` 单发给队友/`team-lead` 或 `*` 广播）、`TeammateIdle` 钩子、`--teammate-mode` 及通过 `TaskStop` 停止队友。
+  - **插件、定时调度与本地 LSP**：支持标准插件目录（`.claude-plugin/plugin.json`、`commands/`、`skills/`、`agents/`、`hooks/hooks.json`、`.mcp.json`、`.lsp.json`），可通过 `--plugin-dir`、`slim-cc plugin ...` 与 `/plugin` / `/reload-plugins` 管理；支持 5 字段 Cron 与 `/loop` / `/schedule`（`CronCreate`、`CronList`、`CronDelete`、`ScheduleWakeup` 与 `.claude/scheduled_tasks.json` 持久化）；内置 stdio JSON-RPC `LSP` 客户端（9 项代码语义查询，设置 `ENABLE_LSP_TOOL=1` 后首轮直接暴露）。
+  - **内置技能与完整交互命令**：内置 `/review`、`/security-review`、`/simplify`、`/verify`、`/batch`、`/debug`，完整补齐 `/doctor`、`/stats`、`/effort`（支持 `xhigh`）、`/fast`、`/allowed-tools`、`/autocompact`、`/add-dir`、`/cd`、`/rename`、`/resume`、`/copy`、`/todos`、`/tasks`、`/btw`、`/theme`、`/vim`，以及 `mcp serve`、`mcp reset-project-choices`、`purge` 等子命令。
+  - **会话级 `--worktree` / `-w`**（支持 `head`/`fresh`）、`EnterWorktree`/`ExitWorktree`、`NotebookEdit`、**扩展钩子**（`PreToolUse`、`PostToolUse`、`PostToolBatch`、`UserPromptSubmit`、`InstructionsLoaded`、`DirectoryAdded`、`TaskCreated`、`TaskCompleted`、`PermissionDenied`、`TeammateIdle`、`CwdChanged`、`WorktreeCreate`、`WorktreeRemove`、`PreModelSwitch`、`PostModelSwitch`、`ConfigChange`、`Stop`、`StopFailure`、`Interrupt`、`SessionEnd` + **HTTP 钩子** 与 `CLAUDE_EFFORT` 注入）、**MCP**（标准输入输出、流式 HTTP 与资源工具）、**计划模式**、**两级 `stale_read` 校验**与**自动压缩熔断**（含超限响应式压缩与 `DISABLE_COMPACT`/`DISABLE_AUTO_COMPACT`）。
 
 ---
 
@@ -63,7 +66,7 @@ Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选�
 - 使用 `--effort low|medium|high|max` 或 `CLAUDE_EFFORT` 指定推理强度，未设置时省略该字段。可运行 `slim-cc -p --effort high --json-schema result.json "总结测试结果"`，也可直接传入 JSON。首次校验失败会要求模型纠正一次，再次失败则以非零状态退出。JSON 输出含 `structured_output`。内置校验器支持对象、数组、基础类型、常用范围约束、正则、枚举、组合条件和本地引用，不支持的关键字会明确报错。
 - 交互终端为工具进度和差异着色，设置 `NO_COLOR` 即可关闭。管道与 JSON 输出自动禁用颜色。按 Ctrl+C 可中断当前请求或前台命令，空闲提示符下连按两次 Ctrl+C 或输入 `/exit` 退出。
 
-## 2.1.351-slim.7 的上下文、输出上限与提示词缓存
+## 2.1.351-slim.9 的上下文、输出上限与提示词缓存
 
 两种协议默认配置 **500,000 词元上下文窗口**（支持 `--context-window N` 或 `CLAUDE_CONTEXT_WINDOW` 覆盖）以及每轮最多输出 **131,072 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
 
@@ -168,5 +171,5 @@ node --test tests/standalone.test.ts
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.7` 对应上游 `2.1.351`）。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.9` 对应上游 `2.1.351`）。
 - **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

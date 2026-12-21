@@ -15,37 +15,45 @@ function gitRoot(cwd:string){
     if(dir===path.dirname(dir))return
   }
 }
-function sources(cwd:string,globalDir?:string){
+function sources(cwd:string,globalDir?:string,addDir:string[]=[],bare=false){
   const files=new Set<string>(),dirs:string[]=[]
   const add=(file:string)=>{
     if(fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()&&canonical(file)===file)files.add(file)
   }
-  function rules(dir:string){
-    const folder=path.join(dir,'rules')
-    if(fs.statSync(folder,{throwIfNoEntry:false})?.isDirectory())
-      for(const f of fs.readdirSync(folder).sort())if(f.endsWith('.md'))add(path.join(folder,f))
+  function walkRules(folder:string){
+    if(!fs.lstatSync(folder,{throwIfNoEntry:false})?.isDirectory()||canonical(folder)!==folder)return
+    for(const entry of fs.readdirSync(folder,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
+      if(entry.isSymbolicLink())continue
+      const target=path.join(folder,entry.name)
+      if(entry.isDirectory())walkRules(target)
+      else if(entry.isFile()&&entry.name.endsWith('.md'))add(target)
+    }
   }
-  for(const dir of globalDir?[globalDir]:globalDirs()){
-    add(path.join(dir,'CLAUDE.md'))
-    rules(dir)
-  }
-  const root=gitRoot(cwd)??cwd
-  for(let d=cwd;;d=path.dirname(d)){
-    dirs.unshift(d)
-    if(d===root)break
-  }
-  for(const dir of dirs){
+  function loadDir(dir:string){
     const main=path.join(dir,'CLAUDE.md'),native=path.join(dir,'.claude','CLAUDE.md')
     if(!fs.existsSync(main)&&!fs.existsSync(native))add(path.join(dir,'AGENTS.md'))
     add(main)
     add(native)
     add(path.join(dir,'CLAUDE.local.md'))
-    rules(path.join(dir,'.claude'))
+    walkRules(path.join(dir,'.claude','rules'))
   }
+  if(!bare){
+    for(const dir of globalDir?[globalDir]:globalDirs()){
+      add(path.join(dir,'CLAUDE.md'))
+      walkRules(path.join(dir,'rules'))
+    }
+    const root=gitRoot(cwd)??cwd
+    for(let d=cwd;;d=path.dirname(d)){
+      dirs.unshift(d)
+      if(d===root)break
+    }
+    for(const dir of dirs)loadDir(dir)
+  }
+  for(const extra of addDir)loadDir(extra)
   return [...files]
 }
 const render=(files:string[])=>files.map(f=>f+'\n'+read(f)).join('\n')
-export function instructions(cwd:string,globalDir?:string){return render(sources(cwd,globalDir))}
+export function instructions(cwd:string,globalDir?:string,addDir:string[]=[]){return render(sources(cwd,globalDir,addDir))}
 function repository(cwd:string){
   if(!gitRoot(cwd))return 'not a repository'
   const git=executable('git')
@@ -57,7 +65,7 @@ function repository(cwd:string){
   return lines.slice(0,12).join('\n')+(lines.length>12?'\n…':'')
 }
 export function snapshot(session:Session,opts:any){
-  const cwd=session.cwd,files=sources(cwd,opts.globalDir)
+  const cwd=session.cwd,files=sources(cwd,opts.globalDir,opts.addDir||[],!!opts.bare)
   const slug=cwd.replace(/[^a-zA-Z0-9]/g,'-')
   const memory=opts.autoMemory===false?[]:[path.join(session.root,'MEMORY.md'),
     ...globalDirs().map(dir=>path.join(dir,'projects',slug,'memory','MEMORY.md'))]

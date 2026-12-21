@@ -144,9 +144,11 @@ export class Anthropic {
     for(;;){
       const model=ctx.model||this.model
       const payload={...request,model,stream}
+      const headers:Record<string,string>={'x-api-key':this.#key,'anthropic-version':'2023-06-01','content-type':'application/json'}
+      if(this.options.betas?.length)headers['anthropic-beta']=this.options.betas.join(',')
       try{
         const res=await fetch(this.baseURL+'/v1/messages',{method:'POST',redirect:'error',
-          headers:{'x-api-key':this.#key,'anthropic-version':'2023-06-01','content-type':'application/json'},
+          headers,
           body:JSON.stringify(payload),signal:modelRequestSignal(this.options.timeout,ctx.signal)})
         if(!res.ok){
           const data=await res.text()

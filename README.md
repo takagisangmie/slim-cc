@@ -2,10 +2,10 @@
 
 [English](README.md) | [Simplified Chinese](README.zh-CN.md)
 
-**`slim-cc` (`2.1.351-slim.7`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
+**`slim-cc` (`2.1.351-slim.9`)** is a zero-dependency, zero-telemetry, API-key-native, single-file clean-room coding CLI for **Windows x64**, **macOS (Apple Silicon & Intel)**, and **Linux (x64 & ARM64)** tracking upstream `2.1.351`.
 
 > Part of the `slim-*` clean-room coding agent family
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.7` · Node 24 SEA · Zero Telemetry · Skills · Custom Subagents · Hooks · Worktree)
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)** (`2.1.351-slim.9` · Node 24 SEA · Zero Telemetry · Agent Teams · Plugins · Cron · LSP · Skills · Hooks · Worktree)
 > - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)** (`1.5.32-slim.6` · Go + Windows Python 3.13.3/`rg` · Zero Telemetry · Cascade · Swarm · `update_steps` · ACP)
 > - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)** (`0.178.0-slim.5` · Go + Windows `rg` · Zero Telemetry · 42× smaller · Responses/Chat/Messages · `apply_patch`)
 
@@ -13,19 +13,22 @@
 
 ## Highlights
 
-- **Direct API Key Access (Dual Protocol)**
-  - **Anthropic Messages API** (`/v1/messages`, `x-api-key`) and **OpenAI Chat Completions API** (`/v1/chat/completions`, `Authorization: Bearer` — works out of the box with OpenAI, DeepSeek, OpenRouter, Ollama, and vLLM).
+- **Direct API Key Access (Multi-Protocol)**
+  - **Anthropic Messages API** (`/v1/messages`, `x-api-key`), **OpenAI Chat Completions API** (`/v1/chat/completions`, `Authorization: Bearer` — works out of the box with OpenAI, DeepSeek, OpenRouter, Ollama, and vLLM), and **OpenAI Responses API** (`/v1/responses`, `Authorization: Bearer`).
   - Settings are applied in descending order of priority, from CLI flags (`--provider`, `--api-key`, `--base-url`, `--model`) to environment variables (`ANTHROPIC_*`, `OPENAI_*`, `DEEPSEEK_API_KEY`, `CLAUDE_PROVIDER`) to saved profiles (`auth login [--global]` / `/login` / `/config`).
   - Dynamic secret redaction across CLI output, streams, logs, and hooks. **Zero telemetry**: all OTLP/telemetry export code is removed and no data is ever sent to vendor servers.
 - **Single-File Cross-Platform Executable**
-  - Node 24 SEA bundles all 26 TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
+  - Node 24 SEA bundles all TypeScript modules and 6 prompt resources into one executable with zero npm runtime dependencies.
   - On **Linux and macOS**, the `Bash` tool uses `/bin/bash` (falling back to `/bin/sh`) and cleans up process groups via `-pid`. `PowerShell` requires `pwsh`.
   - On **Windows**, the `PowerShell` tool falls back `pwsh` → built-in Windows PowerShell 5.1 (UTF-8) → `cmd.exe`. `Bash` requires a compatible Git Bash installation.
   - Worktree isolation automatically falls back to a filtered directory copy (`dircopy`) when Git is unavailable.
 - **Full Agent Harness (`2.1.351` feature alignment)**
   - **Agent skills** are discovered progressively from `.claude/skills/*/SKILL.md`, `~/.claude/skills/*/SKILL.md`, and `.claude/commands/*.md`, on-demand `Skill` tool and `/<skill>` invocation with `${CLAUDE_SKILL_DIR}` and `$ARGUMENTS`.
   - **Custom subagents** in `.claude/agents/*.md`, `~/.claude/agents/*.md`, and `--agents JSON` support `tools`, `model`, `effort`, `isolation: "worktree"`, `background: true`, and independent `autoCompactWindow`.
-  - **Session `--worktree` / `-w`** with `head`/`fresh` baseRef, **Extended Hooks** (`PreToolUse`, `PostToolUse`, `PostToolBatch`, `UserPromptSubmit`, `WorktreeCreate`, `WorktreeRemove`, `PreModelSwitch`, `ConfigChange`, `Stop`, plus **HTTP Hooks** and `CLAUDE_EFFORT`), **MCP** (stdio & Streamable HTTP), **Plan Mode**, **Two-level `stale_read`**, and **Compaction Circuit Breakers**.
+  - **Agent teams & collaboration**: `TeamCreate`, `TeamDelete`, `ListAgents`, persistent background teammates (`Agent` with `name` + `team_name`), JSONL inbox mailboxes (`SendMessage` to teammate, `team-lead`, or `*` broadcast), `TeammateIdle` hooks, `--teammate-mode`, and `TaskStop` for active teammates.
+  - **Plugins, Scheduling & Local LSP**: local plugin bundles (`.claude-plugin/plugin.json`, `commands/`, `skills/`, `agents/`, `hooks/hooks.json`, `.mcp.json`, `.lsp.json`) via `--plugin-dir`, `slim-cc plugin ...`, and `/plugin` / `/reload-plugins`; 5-field cron & `/loop` / `/schedule` (`CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup`, durable `.claude/scheduled_tasks.json`); stdio JSON-RPC `LSP` client (`goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls`, `outgoingCalls`, undeferred with `ENABLE_LSP_TOOL=1`).
+  - **Built-in skills & full REPL**: `/review`, `/security-review`, `/simplify`, `/verify`, `/batch`, `/debug`, `/doctor`, `/stats`, `/effort` (`low|medium|high|xhigh|max`), `/fast`, `/allowed-tools`, `/autocompact`, `/add-dir`, `/cd`, `/rename`, `/resume`, `/copy`, `/todos`, `/tasks`, `/btw`, `/theme`, `/vim`, plus CLI subcommands `mcp serve`, `mcp reset-project-choices`, and `purge`.
+  - **Session `--worktree` / `-w`** with `head`/`fresh` baseRef, `EnterWorktree`/`ExitWorktree`, `NotebookEdit`, **Extended Hooks** (`PreToolUse`, `PostToolUse`, `PostToolBatch`, `UserPromptSubmit`, `InstructionsLoaded`, `DirectoryAdded`, `TaskCreated`, `TaskCompleted`, `PermissionDenied`, `TeammateIdle`, `CwdChanged`, `WorktreeCreate`, `WorktreeRemove`, `PreModelSwitch`, `PostModelSwitch`, `ConfigChange`, `Stop`, `StopFailure`, `Interrupt`, `SessionEnd`, plus **HTTP Hooks** and `CLAUDE_EFFORT`), **MCP** (stdio, Streamable HTTP & resource tools), **Plan Mode**, **Two-level `stale_read`**, and **Compaction Circuit Breakers** (with reactive overflow compaction and `DISABLE_COMPACT`/`DISABLE_AUTO_COMPACT`).
 
 ---
 
@@ -63,7 +66,7 @@ Tool hooks accept regular expression matchers on `PreToolUse`, `PostToolUse` and
 - Use `--effort low|medium|high|max` or `CLAUDE_EFFORT` to request reasoning effort. When unspecified the client omits that field. For example, run `slim-cc -p --effort high --json-schema result.json "Summarize the tests"`. The schema can also be inline JSON. The client requests one correction if validation fails, then exits nonzero on a second failure. JSON output includes `structured_output`. The built-in validator covers objects, arrays, primitives, common bounds, patterns, enums, alternatives and local references. Unsupported keywords produce an error.
 - Interactive terminals color tool progress and diffs. Set `NO_COLOR` to disable coloring. Pipes and JSON output stay plain. Ctrl+C interrupts the active request or foreground command. Press Ctrl+C twice at an idle prompt or type `/exit` to quit.
 
-## Output limits and prompt caching in 2.1.351-slim.7
+## Output limits and prompt caching in 2.1.351-slim.9
 
 Both providers default to a **500,000-token context window** (overridable via `--context-window N` or `CLAUDE_CONTEXT_WINDOW`) and **131,072 output tokens** per model turn. Choose a positive integer within your model's output limit. The CLI flag `--max-tokens 20000` takes precedence over `CLAUDE_MAX_TOKENS`, followed by the `maxTokens` field in `--settings` (for example, `{"maxTokens":20000}`).
 
@@ -168,5 +171,5 @@ Use `node scripts/build-sea.mjs --out PATH` to write only to a custom path. [Git
 
 ## Versioning & Disclaimer
 
-- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.7` tracks upstream `2.1.351`).
+- **Versions** follow `<upstream-version>-slim.<patch>` (e.g., `2.1.351-slim.9` tracks upstream `2.1.351`).
 - **Disclaimer**. This is an independent clean-room implementation for research and local API-key usage. **Not affiliated with, endorsed by, or sponsored by Anthropic.** No proprietary binaries, source code, or prompts from any commercial product are included. Licensed under [MIT](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

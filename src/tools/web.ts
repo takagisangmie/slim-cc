@@ -92,5 +92,6 @@ async function retrieve(u:URL,host:string,input:any,signal:AbortSignal){
   signal.throwIfAborted()
   const raw=Buffer.concat(chunks).toString('utf8')
   const value=/html/i.test(type)||!type&&/<[a-z!]/i.test(raw)?readableHTML(raw):raw
-  return {url:u.href,status,text:value.slice(0,maxChars),truncated:truncated||value.length>maxChars}
+  const offset=Math.max(0,Number.isSafeInteger(input.offset)?input.offset:0)
+  return {url:u.href,status,text:value.slice(offset,offset+maxChars),offset,totalChars:value.length,truncated:truncated||value.length>offset+maxChars}
 }

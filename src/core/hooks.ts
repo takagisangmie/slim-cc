@@ -16,6 +16,7 @@ async function invoke(h:any,data:any){
   return new Promise<any>((resolve,reject)=>{
     const proc=spawn(h.command,{cwd:data.cwd,shell:true,windowsHide:true,detached:process.platform!=='win32',env:{...childEnv(),CLAUDE_EFFORT:data.effort||''}})
     const timer=setTimeout(()=>killTree(proc),(h.timeout||60)*1000)
+    timer.unref?.()
     let output='',error=''
     proc.stdout.setEncoding('utf8').on('data',b=>output+=b)
     proc.stderr.setEncoding('utf8').on('data',b=>error+=b)
@@ -38,12 +39,13 @@ export class Hooks {
   async fire(event:string,data:any={}){
     const result:any={context:[]}
     for(const group of this.config[event]||[]){
-      const matches=(matcher:string)=>!matcher||matcher==='*'||new RegExp(matcher).test(data.tool_name||data.agent_type||'')
+      const matches=(matcher:string)=>!matcher||matcher==='*'||new RegExp(matcher).test(data.tool_name||data.agent_type||data.source||data.trigger||'')
       if(!matches(group.matcher))continue
       for(const hook of group.hooks||[group]){
         if(hook!==group&&!matches(hook.matcher))continue
         const raw=await invoke(hook,{cwd:this.session.cwd,session_id:this.session.id,hook_event_name:event,effort:this.effort,...data,...(result.input?{tool_input:result.input}:{})})
         const r={...raw,...raw?.hookSpecificOutput}
+        if(r.exitCode===2)throw Error(event+' blocked: '+(r.stderr||r.reason||'Hook veto'))
         const decision=r.permissionDecision||r.decision?.behavior||r.decision
         if(r.continue===false||['deny','block'].includes(decision))throw Error(event+' blocked: '+(r.reason||r.permissionDecisionReason||'veto'))
         if(r.updatedInput||r.decision?.updatedInput)result.input=r.updatedInput||r.decision.updatedInput

@@ -23,8 +23,9 @@ function endpoint(value?:string){
   return url
 }
 const compat=(url?:URL)=>url&&(['api.openai.com','api.deepseek.com','openrouter.ai'].includes(url.hostname)||url.pathname.includes('/chat/completions'))
+const resp=(url?:URL)=>url&&/\/responses$/.test(url.pathname)
 function inferred(config:any){
-  return config.provider||(compat(endpoint(config.baseURL))?'openai':undefined)
+  return config.provider||(resp(endpoint(config.baseURL))?'responses':compat(endpoint(config.baseURL))?'openai':undefined)
 }
 export function resolveAuth(opts:any={},env=process.env){
   const cwd=opts.cwd||process.cwd()
@@ -34,10 +35,11 @@ export function resolveAuth(opts:any={},env=process.env){
   const deep=!!env.DEEPSEEK_API_KEY&&!env.OPENAI_API_KEY
   const openKey=env.OPENAI_API_KEY||env.DEEPSEEK_API_KEY
   const provider=opts.provider||env.CLAUDE_PROVIDER||inferred(opts)||
-    (openKey&&!env.ANTHROPIC_API_KEY||compat(endpoint(env.OPENAI_BASE_URL))||compat(endpoint(env.ANTHROPIC_BASE_URL))?'openai':
-      env.ANTHROPIC_API_KEY?'anthropic':inferred(local)||inferred(global)||'anthropic')
-  if(!['anthropic','openai'].includes(provider))throw Error('Invalid provider')
-  const open=provider==='openai'
+    (resp(endpoint(env.OPENAI_BASE_URL))?'responses':
+      openKey&&!env.ANTHROPIC_API_KEY||compat(endpoint(env.OPENAI_BASE_URL))||compat(endpoint(env.ANTHROPIC_BASE_URL))?'openai':
+        env.ANTHROPIC_API_KEY?'anthropic':inferred(local)||inferred(global)||'anthropic')
+  if(!['anthropic','openai','responses'].includes(provider))throw Error('Invalid provider')
+  const open=provider==='openai'||provider==='responses'
   const api=open?openKey:env.ANTHROPIC_API_KEY
   const envURL=open?env.OPENAI_BASE_URL||(compat(endpoint(env.ANTHROPIC_BASE_URL))&&env.ANTHROPIC_BASE_URL)||(deep?'https://api.deepseek.com':undefined):env.ANTHROPIC_BASE_URL
   const envModel=open?env.OPENAI_MODEL:env.ANTHROPIC_MODEL

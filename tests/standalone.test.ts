@@ -48,9 +48,11 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.351-slim.7')
+  assert.equal(meta('--version'),'2.1.351-slim.9')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
+  assert.match(meta('--help'),/--plugin-dir/)
+  assert.match(meta('--help'),/--teammate-mode/)
 })
 test('doctor runs with embedded Node, no project assets or user keys',()=>{
   const d=JSON.parse(meta('doctor'))
@@ -317,4 +319,34 @@ test('bare executable keeps help and typos local and resumes the selected model 
   const r=run(['--continue'],'/status\n/exit\n')
   assert.equal(JSON.parse(r.stdout).session,item.id)
   assert.match(r.stderr,/mode=plan.*model=local-fixture.*Read/)
+})
+
+test('bare executable supports new v9 REPL commands, plugin CLI, mcp serve and purge',()=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'v9-'))
+  const plug=path.join(cwd,'demo-plugin')
+  fs.mkdirSync(path.join(plug,'.claude-plugin'),{recursive:true})
+  fs.writeFileSync(path.join(plug,'.claude-plugin','plugin.json'),JSON.stringify({name:'demo',version:'0.1.0'}))
+  const val=spawnSync(bin,['plugin','validate',plug],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000})
+  assert.equal(val.status,0,val.stderr)
+  assert.equal(JSON.parse(val.stdout).valid,true)
+
+  const repl=spawnSync(bin,['--plugin-dir',plug],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000,
+    input:'/doctor\n/effort xhigh\n/fast on\n/rename v9-named\n/tasks\n/todos\n/loop 5m check build\n/schedule list\n/quit\n'})
+  assert.equal(repl.status,0,repl.stderr)
+  assert.match(repl.stdout,/"contextWindow":\s*500000/)
+  assert.match(repl.stdout,/"maxTokens":\s*131072/)
+  assert.match(repl.stdout,/"effort":\s*"xhigh"/)
+  assert.match(repl.stdout,/"fastMode":\s*true/)
+  assert.match(repl.stdout,/"name":\s*"v9-named"/)
+  assert.match(repl.stdout,/"cron":\s*"\*\/5 \* \* \* \*"/)
+
+  const mcpSrv=spawnSync(bin,['mcp','serve'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000,
+    input:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\n'+JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})+'\n'})
+  assert.equal(mcpSrv.status,0,mcpSrv.stderr)
+  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.351-slim\.9"\}/)
+  assert.match(mcpSrv.stdout,/"tools":\[/)
+
+  const dry=spawnSync(bin,['purge','--dry-run'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000})
+  assert.equal(dry.status,0,dry.stderr)
+  assert.equal(JSON.parse(dry.stdout).removed,false)
 })

@@ -5,7 +5,7 @@ import {changeSummary} from '../core/diff.ts'
 import {sha,canonical,positive} from '../core/shared.ts'
 import type {Session} from '../core/session.ts'
 
-export const target=(cwd:string,input:any)=>canonical(path.resolve(cwd,input.file_path??input.path??'.'))
+export const target=(cwd:string,input:any)=>canonical(path.resolve(cwd,input.file_path??input.path??input.notebook_path??'.'))
 function baseline(file:string,content:string,isPartialView=false){
   const timestamp=Math.floor(fs.statSync(file).mtimeMs)
   return {timestamp,mtimeMs:timestamp,content,contentHash:sha(content),isPartialView}
@@ -31,6 +31,13 @@ export function streamImage(block:any){
   if(image.source.data!==source.data)throw Error('Invalid base64 image')
   return image
 }
+function readBaseline(s:Session,file:string){
+  const r=s.readFileState.get(file)
+  if(!r||r.isPartialView)throw Error('Read it first before writing to it.')
+  const old=fs.readFileSync(file,'utf8')
+  if(r.contentHash?sha(old)!==r.contentHash:old!==r.content)throw Error('stale_read')
+  return old
+}
 export async function fileTool(s:Session,name:string,i:any){
   const file=target(s.cwd,i)
   if(name==='Read'){
@@ -46,26 +53,37 @@ export async function fileTool(s:Session,name:string,i:any){
     const content=bytes.toString('utf8')
     const lines=content.split(/\r?\n/)
     const start=positive(i.offset,1)-1
-    const view=lines.slice(start,start+positive(i.limit,lines.length))
-    const partial=start>0||view.length<lines.length
+    let view=lines.slice(start,start+positive(i.limit,lines.length))
+    let truncatedByTokenCap=false
+    if(!i.limit&&!i.allow_large){
+      let chars=0,cap=0
+      while(cap<view.length){
+        const lineLen=String(start+cap+1).length+1+view[cap].length+1
+        if(cap>0&&chars+lineLen>100000){truncatedByTokenCap=true;break}
+        chars+=lineLen;cap++
+      }
+      if(truncatedByTokenCap)view=view.slice(0,cap)
+    }
+    const partial=start>0||view.length<lines.length||truncatedByTokenCap
     s.readFileState.set(file,{...baseline(file,partial?view.join('\n'):content,partial),offset:start+1,limit:i.limit})
-    return {file,content:view.map((l,j)=>(start+j+1)+'\t'+l).join('\n'),isPartialView:partial,totalLines:lines.length}
+    return {file,content:view.map((l,j)=>(start+j+1)+'\t'+l).join('\n'),isPartialView:partial,startLine:start+1,numLines:view.length,totalLines:lines.length,
+      ...(truncatedByTokenCap?{truncatedByTokenCap:true}:{}) }
   }
   let old=''
   if(fs.existsSync(file)){
-    const r=s.readFileState.get(file)
-    if(!r||r.isPartialView)throw Error('Read it first before writing to it.')
-    old=fs.readFileSync(file,'utf8')
-    if(r.contentHash?sha(old)!==r.contentHash:old!==r.content)throw Error('stale_read')
+    old=readBaseline(s,file)
   }else if(name==='Edit'||s.readFileState.has(file))throw Error('stale_read: file missing')
   let next=i.content,count=1
   if(name==='Edit'){
     if(!i.old_string||i.old_string===i.new_string)throw Error('Expected a nonempty change')
     let parts=old.split(i.old_string),replacement=i.new_string
+    const pureCRLF=old.includes('\r\n')&&!/(?<!\r)\n/.test(old)
     // Read displays LF separators. Prefer exact matches in mixed-ending files.
     if(parts.length===1&&old.includes('\r\n')&&!i.old_string.includes('\r\n')){
       parts=old.split(i.old_string.replace(/\n/g,'\r\n'))
       replacement=i.new_string.replace(/\r?\n/g,'\r\n')
+    }else if(parts.length>1&&pureCRLF&&!i.old_string.includes('\r\n')&&i.new_string.includes('\n')&&!i.new_string.includes('\r\n')){
+      replacement=i.new_string.replace(/\n/g,'\r\n')
     }
     count=parts.length-1
     if(!count)throw Error('old_string not found. Read the current file and copy the exact text including whitespace.')
@@ -79,15 +97,51 @@ export async function fileTool(s:Session,name:string,i:any){
   s.readFileState.set(file,baseline(file,next))
   return {file,count,...patch}
 }
+export async function notebookEdit(s:Session,i:any){
+  const file=target(s.cwd,i)
+  if(!fs.existsSync(file))throw Error('stale_read: file missing')
+  const old=readBaseline(s,file)
+  const nb=JSON.parse(old)
+  if(!nb||!Array.isArray(nb.cells))throw Error('Invalid notebook JSON')
+  const mode=i.edit_mode||'replace'
+  if(!['replace','insert','delete'].includes(mode))throw Error('Invalid edit_mode')
+  const cellType=i.cell_type||'code'
+  if(!['code','markdown','raw'].includes(cellType))throw Error('Invalid cell_type')
+  const toArray=(src:string)=>src.split('\n').map((l,idx,arr)=>idx<arr.length-1?l+'\n':l).filter((l,idx,arr)=>!(idx===arr.length-1&&l===''))
+  const idx=i.cell_id?nb.cells.findIndex((c:any)=>c.id===i.cell_id):-1
+  if(mode==='replace'){
+    const pos=i.cell_id?idx:(nb.cells.length===1?0:-1)
+    if(pos<0)throw Error('Cell not found: '+(i.cell_id||''))
+    const cell=nb.cells[pos]
+    cell.source=typeof cell.source==='string'?i.new_source:toArray(i.new_source)
+    if(i.cell_type)cell.cell_type=cellType
+  }else if(mode==='insert'){
+    if(i.cell_id&&idx<0)throw Error('Cell not found: '+i.cell_id)
+    const pos=i.cell_id?idx+1:0
+    const cell:any={cell_type:cellType,source:toArray(i.new_source),metadata:{},...(cellType==='code'?{outputs:[],execution_count:null}:{})}
+    nb.cells.splice(pos,0,cell)
+  }else{
+    if(idx<0)throw Error('Cell not found: '+(i.cell_id||''))
+    nb.cells.splice(idx,1)
+  }
+  const next=JSON.stringify(nb,null,1)+'\n'
+  const patch=changeSummary(old,next)
+  s.snapshot(file,next)
+  fs.writeFileSync(file,next)
+  s.readFileState.set(file,baseline(file,next))
+  return {file,edit_mode:mode,cell_id:i.cell_id,...patch}
+}
 const types:Record<string,string[]>={
   ts:['ts','tsx','cts','mts'],js:['js','jsx','cjs','mjs'],py:['py','pyi'],md:['md','markdown'],
-  json:['json','jsonc'],yaml:['yml','yaml'],rust:['rs'],cpp:['cc','cpp','cxx','hpp','h'],go:['go']
+  json:['json','jsonc'],yaml:['yml','yaml'],rust:['rs'],cpp:['cc','cpp','cxx','hpp','h'],c:['c','h'],
+  go:['go'],java:['java'],rb:['rb'],php:['php'],sh:['sh','bash','zsh'],html:['html','htm'],css:['css','scss','less'],
+  xml:['xml'],toml:['toml'],sql:['sql'],kt:['kt','kts'],swift:['swift']
 }
 export async function search(cwd:string,name:string,i:any){
-  const base=target(cwd,i),started=Date.now(),limit=positive(i.head_limit,100),offset=positive(i.offset,0)
+  const base=target(cwd,i),started=Date.now(),limit=i.head_limit===0?Infinity:positive(i.head_limit,100),offset=positive(i.offset,0)
   const mode=i.output_mode??'files_with_matches'
   if(!['content','count','files_with_matches'].includes(mode))throw Error('Invalid output_mode')
-  const flags=(i['-i']||i.ignore_case?'i':'')+(i.multiline?'gms':'')
+  const flags=(i['-i']||i.ignore_case?'i':'')+(i.multiline?'gms':i['-o']?'g':'')
   const results:any[]=[],pattern=name==='Grep'?new RegExp(i.pattern,flags):null
   let timedOut=false
   const expired=()=>timedOut||=(Date.now()-started>positive(i.timeout,10000))
@@ -114,12 +168,12 @@ export async function search(cwd:string,name:string,i:any){
     const data=bytes.toString('utf8')
     const lines=data.split(/\r?\n/)
     let count=0
-    function hit(n:number,end=n){
+    function hit(n:number,end=n,matched?:string){
       count++
       if(mode==='files_with_matches'){results.push(file);return true}
       if(mode==='content'){
         const c=i.context??i['-C']??0
-        results.push({file,...(i['-n']===false?{}:{line:n+1}),text:lines.slice(n,end+1).join('\n'),
+        results.push({file,...(i['-n']===false?{}:{line:n+1}),text:matched??lines.slice(n,end+1).join('\n'),
           context:lines.slice(Math.max(0,n-(i['-B']??c)),end+1+(i['-A']??c))})
       }
       return full()
@@ -129,13 +183,16 @@ export async function search(cwd:string,name:string,i:any){
       for(const match of lines.join('\n').matchAll(pattern)){
         while(cursor<match.index!)cursor+=lines[n++].length+1
         const start=cursor>match.index!?n-1:n
-        if(hit(start,start+match[0].split('\n').length-1))break
+        if(hit(start,start+match[0].split('\n').length-1,i['-o']?match[0]:undefined))break
       }
     }else for(let n=0;n<lines.length&&!full();n++){
-      if(pattern.test(lines[n])&&hit(n))break
+      if(i['-o']){
+        for(const match of lines[n].matchAll(pattern))if(hit(n,n,match[0]))break
+      }else if(pattern.test(lines[n])&&hit(n))break
     }
     if(count&&mode==='count')results.push({file,count})
   }
   await walk(base)
-  return {results:results.slice(offset,offset+limit),truncated:results.length>offset+limit,timedOut}
+  return {results:results.slice(offset,offset+limit),truncated:results.length>offset+limit,
+    countIsComplete:!timedOut&&results.length<=offset+limit,appliedLimit:Number.isFinite(limit)?limit:0,appliedOffset:offset,timedOut}
 }

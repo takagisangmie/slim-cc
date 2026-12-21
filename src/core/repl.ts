@@ -1,11 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
+import {spawnSync} from 'node:child_process'
 import {sessions} from './session.ts'
-import {canonical,inside} from './shared.ts'
+import {canonical,effortLevel,inside} from './shared.ts'
 import {redact,safeJSON,streamBoundary} from './guardrails.ts'
 import {palette} from './terminal.ts'
 import {skillList} from './skills.ts'
+import {managePlugin} from './plugins.ts'
 import {agents} from '../tools/tasks.ts'
 import type {Loop} from './loop.ts'
 
@@ -27,7 +29,7 @@ export function display(loop:Loop){
     if(e.subtype==='repeat_warning')console.warn(redact(e.message))
     if(e.type==='stream_event'){
       const x=e.event
-      const delta=x.delta?.type==='text_delta'?x.delta.text:x.choices?.[0]?.delta?.content
+      const delta=x.delta?.type==='text_delta'?x.delta.text:x.choices?.[0]?.delta?.content??(x.type==='response.output_text.delta'?x.delta:undefined)
       if(typeof delta!=='string'||!delta)return
       ready()
       buffer+=delta
@@ -123,11 +125,11 @@ async function browse(loop:Loop,arg:string){
   }):'No MCP servers configured'
   const [op,server,uri]=arg.split(/\s+/)
   if(op==='read'&&server&&uri)return (await loop.tools.client(server)).read(uri)
-  if(!['resources','prompts'].includes(op))throw Error('Use /mcp resources|prompts [server] or /mcp read server URI')
+  if(!['resources','prompts','tools'].includes(op))throw Error('Use /mcp resources|prompts|tools [server] or /mcp read server URI')
   const results=[]
   for(const name of server?[server]:servers){
     const client=await loop.tools.client(name)
-    const items=op==='resources'?await client.resources():await client.prompts()
+    const items=op==='resources'?await client.resources():op==='prompts'?await client.prompts():client.tools.map(t=>({name:t.name,description:t.description}))
     results.push({name,[op]:items})
   }
   return results.length?results:'No MCP servers configured'
@@ -144,6 +146,13 @@ export async function approval(question:Function,cwd:string,name:string,input:an
   return {action:'deny',reason:answer.replace(/^n(?:o)?(?:\s+|$)/i,'')||'User declined'}
 }
 
+function copyClipboard(text:string){
+  const cmd=process.platform==='win32'?['clip.exe',[]]:process.platform==='darwin'?['pbcopy',[]]:['xclip',['-selection','clipboard']]
+  try{
+    const r=spawnSync(cmd[0] as string,cmd[1] as string[],{input:text,stdio:['pipe','ignore','ignore'],timeout:2000})
+    return r.status===0
+  }catch{return false}
+}
 export async function command(loop:Loop,entry:string,print:Function){
   const s=loop.session,o=loop.o
   const [cmd]=entry.split(/\s+/),arg=entry.slice(cmd.length).trim()
@@ -167,10 +176,10 @@ export async function command(loop:Loop,entry:string,print:Function){
     case '/branches':print({worktree:s.cwd,current:s.id,parent:s.state.parent,sessions:sessions(s.cwd)});break
     case '/fork':{
       loop.persist()
-      s.branch()
+      s.branch(s.id,arg||undefined)
       o.sessionId=s.id
       loop.grants.clear()
-      print({session:s.id,parent:s.state.parent,mode:o.mode,model:loop.provider.model})
+      print({session:s.id,parent:s.state.parent,...(s.state.name?{name:s.state.name}:{}),mode:o.mode,model:loop.provider.model})
       break
     }
     case '/export':print(exportChat(loop,arg));break
@@ -198,6 +207,115 @@ export async function command(loop:Loop,entry:string,print:Function){
       const b=loop.billing,cache_read=b.cache_read||0,cache_creation=b.cache_creation||0
       const input=b.input+cache_read+cache_creation
       print({input,cache_read,cache_creation,output:b.output,cache_hit_rate:(input?100*cache_read/input:0).toFixed(2)+'%',estimated_usd:b.cost})
+      break
+    }
+    case '/stats':{
+      const b=loop.billing,cache_read=b.cache_read||0,cache_creation=b.cache_creation||0
+      const input=b.input+cache_read+cache_creation
+      print({session:s.id,model:loop.provider.model,turns:s.messages.filter(m=>m.role==='assistant').length,messages:s.messages.length,
+        input,cache_read,cache_creation,output:b.output,cache_hit_rate:(input?100*cache_read/input:0).toFixed(2)+'%',estimated_usd:b.cost})
+      break
+    }
+    case '/effort':{
+      if(!arg)print({effort:o.effort||'auto'})
+      else if(arg==='auto'||arg==='unset'){delete o.effort;loop.hooks.effort=undefined;print({effort:'auto'})}
+      else{const lvl=effortLevel(arg);if(!lvl)throw Error('Expected low|medium|high|xhigh|max|auto|unset');o.effort=lvl;loop.hooks.effort=lvl;print({effort:lvl})}
+      break
+    }
+    case '/fast':{
+      if(!arg)print({fastMode:!!o.fastMode})
+      else if(arg==='on'||arg==='true'){o.fastMode=true;print({fastMode:true})}
+      else if(arg==='off'||arg==='false'){o.fastMode=false;print({fastMode:false})}
+      else throw Error('Use /fast [on|off]')
+      break
+    }
+    case '/theme':{
+      if(!arg)print({theme:o.theme||'dark'})
+      else{o.theme=arg;print({theme:o.theme})}
+      break
+    }
+    case '/vim':{
+      if(!arg)print({vimMode:!!o.vimMode})
+      else if(arg==='on'||arg==='true'){o.vimMode=true;print({vimMode:true})}
+      else if(arg==='off'||arg==='false'){o.vimMode=false;print({vimMode:false})}
+      else throw Error('Use /vim [on|off]')
+      break
+    }
+    case '/debug':{
+      if(arg==='off'||arg==='false'){o.debug=false;delete o.debugFilter}
+      else if(arg==='on'||arg==='true'){o.debug=true}
+      else if(arg){o.debug=true;o.debugFilter=arg}
+      else if(o.debug===undefined)o.debug=true
+      else o.debug=!o.debug
+      print({debug:!!o.debug,filter:o.debugFilter||'*',diagnostics:loop.diagnostics})
+      break
+    }
+    case '/allowed-tools':
+    case '/allowedTools':{
+      o.permissions??={allow:[],deny:[],ask:[]}
+      o.permissions.allow??=[];o.permissions.deny??=[]
+      if(!arg){print({allow:o.permissions.allow,deny:o.permissions.deny,ask:o.permissions.ask||[]});break}
+      const [op,...rest]=arg.split(/\s+/),rule=rest.join(' ').trim()
+      if(op==='add'&&rule){if(!o.permissions.allow.includes(rule))o.permissions.allow.push(rule)}
+      else if(op==='deny'&&rule){if(!o.permissions.deny.includes(rule))o.permissions.deny.push(rule)}
+      else if((op==='remove'||op==='rm')&&rule){
+        o.permissions.allow=o.permissions.allow.filter((r:string)=>r!==rule)
+        o.permissions.deny=o.permissions.deny.filter((r:string)=>r!==rule)
+      }else throw Error('Use /allowed-tools [add|deny|remove <rule>]')
+      print({allow:o.permissions.allow,deny:o.permissions.deny})
+      break
+    }
+    case '/autocompact':{
+      if(!arg)print({autoCompactWindow:o.autoCompactWindow??'auto'})
+      else if(arg==='auto'||arg==='unset'){delete o.autoCompactWindow;print({autoCompactWindow:'auto'})}
+      else{
+        const n=Number(arg)
+        if(!Number.isInteger(n)||n<100000)throw Error('Expected auto or integer >= 100000')
+        o.autoCompactWindow=n;print({autoCompactWindow:n})
+      }
+      break
+    }
+    case '/add-dir':{
+      if(!arg)print({roots:o.roots})
+      else print(await loop.addDirectory(arg))
+      break
+    }
+    case '/cd':{
+      if(!arg)print({cwd:s.cwd})
+      else print(await loop.changeDirectory(arg))
+      break
+    }
+    case '/rename':{
+      if(!arg)throw Error('Use /rename <name>')
+      s.saveState(o.mode,loop.provider.model,arg)
+      print({session:s.id,name:s.state.name})
+      break
+    }
+    case '/copy':{
+      const msgs=transcript(loop).filter(m=>m.role==='assistant')
+      if(!msgs.length){print('No assistant message to copy');break}
+      const idx=arg?Number(arg):1
+      if(!Number.isInteger(idx)||idx<1||idx>msgs.length)throw Error('Message index out of range (1..'+msgs.length+')')
+      const text=msgs[msgs.length-idx].text
+      const clipboard=copyClipboard(text)
+      print({copied:idx,chars:text.length,clipboard,preview:text.slice(0,120)})
+      break
+    }
+    case '/todos':print(loop.tools.graph.todos);break
+    case '/tasks':print({tasks:loop.tools.graph.run('TaskList',{}),jobs:[...loop.tools.jobs.active.keys()],teammates:loop.listAgents({}).agents,scheduled:loop.tools.scheduler.list()});break
+    case '/plugin':{
+      const [op,...rest]=arg?arg.split(/\s+/):['list']
+      if(op==='reload'){print(await loop.reloadPlugins());break}
+      const res=managePlugin(op,rest.join(' '),s.cwd)
+      if(['enable','disable','install','uninstall','remove'].includes(op))await loop.reloadPlugins()
+      print(res)
+      break
+    }
+    case '/reload-plugins':print(await loop.reloadPlugins());break
+    case '/schedule':{
+      if(!arg||arg==='list')print(loop.tools.scheduler.list())
+      else if(arg.startsWith('delete ')){print(loop.tools.scheduler.delete(arg.slice(7).trim()))}
+      else throw Error('Use /schedule [list|delete <id>]')
       break
     }
     case '/mcp':print(await browse(loop,arg));break

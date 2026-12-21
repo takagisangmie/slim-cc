@@ -36,8 +36,8 @@ export function modelRequestSignal(timeout?:number,signal?:AbortSignal){
   const deadline=AbortSignal.timeout(ms<=0x7fffffff?ms:fallback)
   return signal?AbortSignal.any([deadline,signal]):deadline
 }
-export function effortLevel(value:any=process.env.CLAUDE_EFFORT){
-  if(value!==undefined&&!['low','medium','high','max'].includes(value))throw Error('Invalid --effort / CLAUDE_EFFORT (low, medium, high or max)')
+export function effortLevel(value:any=process.env.CLAUDE_EFFORT??process.env.CLAUDE_CODE_EFFORT_LEVEL){
+  if(value!==undefined&&!['low','medium','high','xhigh','max'].includes(value))throw Error('Invalid --effort / CLAUDE_EFFORT (low, medium, high, xhigh or max)')
   return value
 }
 export function outputLimit(value:unknown=process.env.CLAUDE_MAX_TOKENS??131072){

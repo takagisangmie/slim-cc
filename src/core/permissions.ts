@@ -4,7 +4,7 @@ import {inside} from './shared.ts'
 import {target} from '../tools/files.ts'
 
 export const modes=['default','acceptEdits','plan','auto','dontAsk','bypassPermissions']
-export const readOnly=new Set(['Read','Glob','Grep','Skill','TaskOutput','TaskGet','TaskList','ToolSearch'])
+export const readOnly=new Set(['Read','Glob','Grep','Skill','TaskOutput','TaskGet','TaskList','ToolSearch','ListAgents','CronList','LSP','ListMcpResourcesTool','ReadMcpResourceTool'])
 // Strip only the literal body consumed by cat. Preserve output redirects,
 // surrounding commands and all interpreter, pipeline and unquoted input.
 export function bashPolicyCommand(command:string){
@@ -20,7 +20,7 @@ export function bashPolicyCommand(command:string){
 }
 export function permission(name:string,input:any,o:any){
   const p=o.permissions||o,mode=o.mode||'default',shell=['Bash','PowerShell'].includes(name)
-  const write=['Write','Edit'].includes(name),file=write||['Read','Glob','Grep'].includes(name)
+  const write=['Write','Edit','NotebookEdit'].includes(name),file=write||['Read','Glob','Grep'].includes(name)
   const raw=String(input.command||input.url||'')
   const policyArg=name==='Bash'?bashPolicyCommand(raw):raw
   const original=classify(name,input)
@@ -64,7 +64,7 @@ export function permission(name:string,input:any,o:any){
       if(!glob)return true
       const candidates=!allow&&name==='Bash'&&arg.includes('\n')?[arg,...arg.split('\n').map(line=>line.trim())]:[arg]
       if(!allow&&arg!==raw&&name==='Bash')candidates.push(raw.slice(0,raw.indexOf('\n')).trim())
-      return candidates.some(value=>glob.endsWith(':*')?
+      return candidates.some(value=>glob.endsWith(':*')||(shell&&glob.endsWith(' *'))?
         value===glob.slice(0,-2)||value.startsWith(glob.slice(0,-2)+' '):
         path.matchesGlob(value,glob)||file&&path.matchesGlob(path.relative(o.cwd,value),glob))
     })
@@ -75,7 +75,9 @@ export function permission(name:string,input:any,o:any){
   if(shell&&analyzeShell(arg).review)return ask('shell syntax requires review')
   if(match(p.alwaysAllowRules||p.allow,true))return decision('allow','allow rule')
   if(name==='ExitPlanMode')return ask('approve plan')
-  if(mode==='bypassPermissions'||readOnly.has(name)||/^(?:Task|TodoWrite|EnterPlanMode|AskUserQuestion|SendMessage)/.test(name))return decision('allow',mode)
+  if(o.restricted&&mode==='bypassPermissions')return deny('restricted mode refuses bypassPermissions')
+  if(o.restricted&&write&&/(?:^|[\\/])(?:\.git[\\/]|package\.json|tsconfig\.json|\.claude[\\/]|\.mcp\.json|\.lsp\.json)$/i.test(arg))return ask('restricted mode requires approval for config/git files')
+  if(mode==='bypassPermissions'||readOnly.has(name)||/^(?:Task|TodoWrite|EnterPlanMode|EnterWorktree|ExitWorktree|AskUserQuestion|SendMessage|TeamCreate|TeamDelete|Cron|ScheduleWakeup)/.test(name))return decision('allow',mode)
   if(write&&['acceptEdits','auto'].includes(mode))return decision('allow',mode)
   if(mode==='auto'&&shell&&analyzeShell(arg).readOnly)return decision('allow','static read')
   return ask('permission required')

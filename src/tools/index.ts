@@ -1,11 +1,14 @@
 import {template,type Schema} from '../core/shared.ts'
 import {MCP} from '../core/mcp.ts'
-import {fileTool,search} from './files.ts'
+import {fileTool,notebookEdit,search} from './files.ts'
 import {webFetch} from './web.ts'
 import {Jobs} from './shell.ts'
-import {TaskGraph} from './tasks.ts'
+import {TaskGraph,TeamStore} from './tasks.ts'
+import {Scheduler} from './cron.ts'
+import {LSPManager} from './lsp.ts'
 
-const types={s:'string',n:'integer',a:'array',b:'boolean'}
+const types:Record<string,string>={s:'string',n:'integer',a:'array',b:'boolean',o:'object'}
+const deferredRe=/^(Task|WebFetch|TodoWrite|SendMessage|NotebookEdit|EnterWorktree|ExitWorktree|ListMcpResourcesTool|ReadMcpResourceTool|TeamCreate|TeamDelete|ListAgents|CronCreate|CronDelete|CronList|ScheduleWakeup|LSP)/
 export const schemas:Schema[]=template('tools.txt').split(/\r?\n/).map(line=>{
   const [name,description,spec]=line.split('|')
   const required=[],properties:any={}
@@ -14,7 +17,8 @@ export const schemas:Schema[]=template('tools.txt').split(/\r?\n/).map(line=>{
     if(field.endsWith('!'))required.push(key)
     properties[key]={type:types[t],...(t==='a'?{items:{}}:{})}
   }
-  return {name,description,input_schema:{type:'object',properties,required,additionalProperties:false},isDeferred:/^(Task|WebFetch|TodoWrite|SendMessage)/.test(name)}
+  return {name,description,input_schema:{type:'object',properties,required,additionalProperties:false},
+    isDeferred:name==='LSP'?process.env.ENABLE_LSP_TOOL!=='1':deferredRe.test(name)}
 })
 export function validate(schema:Schema,i:any){
   if(!i||typeof i!=='object'||Array.isArray(i))throw Error('Expected object input')
@@ -25,7 +29,7 @@ export function validate(schema:Schema,i:any){
     if(!field&&spec.additionalProperties===false)throw Error('Unknown field '+k)
     const t=field?.type
     if(!t||typeof t!=='string')continue
-    if(!(t==='integer'?Number.isSafeInteger(v):t==='array'?Array.isArray(v):typeof v===t))throw Error('Invalid '+k)
+    if(!(t==='integer'?Number.isSafeInteger(v):t==='array'?Array.isArray(v):t==='object'?(v!==null&&typeof v==='object'&&!Array.isArray(v)):typeof v===t))throw Error('Invalid '+k)
     if(field.enum&&!field.enum.includes(v))throw Error('Invalid '+k)
   }
 }
@@ -34,14 +38,22 @@ export class Tools {
   clients=new Map<string,MCP>()
   jobs:Jobs
   graph=new TaskGraph()
+  teams:TeamStore
+  scheduler:Scheduler
+  lsp:LSPManager
   s:any
   o:any
   onMCP?:(event:any)=>void
-  constructor(session:any,opts:any,onMCP?:(event:any)=>void){
+  constructor(session:any,opts:any,onMCP?:(event:any)=>void,onCron?:(job:any)=>void){
     this.onMCP=onMCP
     this.s=session;this.o=opts
     this.jobs=new Jobs(opts.shells)
+    this.teams=new TeamStore(session.root)
+    this.scheduler=new Scheduler(session.cwd,onCron)
+    this.lsp=new LSPManager(session.cwd,opts.lspServers||{})
     this.all=this.all.filter(t=>!['Bash','PowerShell'].includes(t.name)||this.jobs.shells.has(t.name))
+    if(opts.restricted&&!opts.builtInTools)this.all=this.all.filter(t=>!['Bash','PowerShell','WebFetch'].includes(t.name))
+    if(opts.builtInTools)this.all=this.all.filter(t=>opts.builtInTools.includes(t.name))
     if(opts.agentTools)this.all=this.all.filter(t=>opts.agentTools.includes(t.name))
   }
   async client(name:string){
@@ -71,6 +83,11 @@ export class Tools {
     if(this.o.depth&&[...this.jobs.active.values()].some(job=>job.controller)&&!pool.some(t=>t.name==='TaskStop')){
       pool.push(schemas.find(t=>t.name==='TaskStop')!)
     }
+    // Team members can always message team-lead / teammates without calling ToolSearch first.
+    if(this.o.isTeammate&&!pool.some(t=>t.name==='SendMessage')){
+      const sm=this.all.find(t=>t.name==='SendMessage')
+      if(sm)pool.push(sm)
+    }
     return pool
   }
   discover(i:any){
@@ -84,6 +101,7 @@ export class Tools {
     const s=this.s,o=this.o
     switch(name){
       case 'Read':case 'Edit':case 'Write':return fileTool(s,name,i)
+      case 'NotebookEdit':return notebookEdit(s,i)
       case 'Glob':case 'Grep':return search(s.cwd,name,i)
       case 'Bash':case 'PowerShell':
         if(o.sandbox?.enabled){
@@ -101,25 +119,35 @@ export class Tools {
         if(o.mode!=='plan'||o.readonly)throw Error('Cannot exit plan mode')
         o.mode=o.previousMode||'default'
         return {mode:o.mode,allowedPrompts:i.allowedPrompts||[]}
+      case 'EnterWorktree':return ctx.enterWorktree(i)
+      case 'ExitWorktree':return ctx.exitWorktree(i)
       case 'AskUserQuestion':
         if(!o.ask)throw Error('No interactive user')
         return {answer:await o.ask(i.question||JSON.stringify(i.questions))}
       case 'Skill':return {skill:i.skill,content:await ctx.skill(i)}
       case 'TaskOutput':return this.jobs.output(i.task_id,i.block,i.timeout)
-      case 'TaskStop':
-        if(o.agentTools&&!o.agentTools.includes('TaskStop')&&!this.jobs.active.get(i.task_id)?.controller)throw Error('Not an owned background agent')
-        return this.jobs.stop(i.task_id)
+      case 'TaskStop':return ctx.stopTask(i)
       case 'TaskGet':if(this.jobs.completed.has(i.taskId))return this.jobs.completed.get(i.taskId)
         if(this.jobs.active.has(i.taskId))return {status:'running'}
         break
       case 'WebFetch':return webFetch(i,o,ctx.signal)
       case 'Agent':return ctx.delegate(i)
-      case 'SendMessage':{
-        const box=o.mail.get(i.to)||[]
-        box.push({from:o.agentName||'main',message:i.message})
-        o.mail.set(i.to,box)
-        return {delivered:true}
+      case 'TeamCreate':return this.teams.create(i)
+      case 'TeamDelete':return ctx.deleteTeam(i)
+      case 'ListAgents':return ctx.listAgents(i)
+      case 'SendMessage':return ctx.sendMessage(i)
+      case 'CronCreate':return this.scheduler.create(i)
+      case 'CronDelete':return this.scheduler.delete(i.id)
+      case 'CronList':return {jobs:this.scheduler.list()}
+      case 'ScheduleWakeup':return this.scheduler.scheduleWakeup(i)
+      case 'LSP':return this.lsp.run(i)
+      case 'ListMcpResourcesTool':{
+        const servers=i.server?[i.server]:Object.keys(o.mcpServers||{})
+        const resources=[]
+        for(const srv of servers)resources.push({server:srv,resources:await (await this.client(srv)).resources()})
+        return resources
       }
+      case 'ReadMcpResourceTool':return (await this.client(i.server)).read(i.uri)
     }
     if(name.startsWith('mcp__')){
       const [,server,...rest]=name.split('__')
@@ -128,7 +156,9 @@ export class Tools {
     return this.graph.run(name,i)
   }
   async close(){
+    this.scheduler.close()
     for(const c of this.clients.values())c.close()
+    await this.lsp.close()
     await this.jobs.close()
   }
 }

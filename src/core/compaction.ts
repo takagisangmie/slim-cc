@@ -3,6 +3,7 @@ import {noReplay} from '../providers/anthropic.ts'
 
 export const keepToolUses=12
 export const reserve=(n:number)=>Math.min(n,20000)
+const off=(key:string)=>['1','true','yes','on'].includes(String(process.env[key]||'').toLowerCase())
 export function threshold(W:number,compactAtMost=Infinity,p=Number(process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE)){
   const t0=Math.min(W-13000,compactAtMost)
   return p>0&&p<=100?Math.min(t0,Math.floor(W*p/100)):t0
@@ -17,6 +18,7 @@ export class Compactor {
   consecutiveRapidRefills=0
   last=-Infinity
   async run(messages:Message[],turn:number,summarize:Function,manual=false){
+    if(off('DISABLE_COMPACT')||(!manual&&off('DISABLE_AUTO_COMPACT')))return messages
     if(!manual&&this.consecutiveFailures>=3)return messages
     if(!manual&&turn-this.last<3&&this.consecutiveRapidRefills>=2){
       this.consecutiveRapidRefills++

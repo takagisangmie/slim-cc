@@ -25,6 +25,7 @@ import {MCP,mcpLimit} from '../src/core/mcp.ts'
 import {fileTool,search} from '../src/tools/files.ts'
 import {Jobs,limits,resolveShell,detectShells} from '../src/tools/shell.ts'
 import {OpenAICompat} from '../src/providers/openai.ts'
+import {OpenAIResponses} from '../src/providers/responses.ts'
 import {resolveAuth} from '../src/core/auth.ts'
 import {Hooks} from '../src/core/hooks.ts'
 import {TaskGraph,worktree} from '../src/tools/tasks.ts'
@@ -1938,3 +1939,264 @@ test('v6 changing task output is progress while identical stalled polls still tr
   await assert.rejects(l.batch(Array.from({length:13},call)),/repeated_tool_calls/)
   assert.equal(l.contexts.length,2)
 })
+test('v8 Responses API SSE/JSON, truncated function_call recovery, and cached tokens',async t=>{
+  const events=[
+    {type:'response.output_item.added',item:{id:'fc1',type:'function_call',call_id:'call_1',name:'Write',arguments:''}},
+    {type:'response.function_call_arguments.delta',item_id:'fc1',delta:'{"file_path":"a.txt","content":"ok"}'},
+    {type:'response.completed',response:{id:'resp_1',model:'gpt-5',status:'completed',output:[
+      {type:'reasoning',summary:[{text:'reason'}]},
+      {type:'function_call',call_id:'call_1',name:'Write',arguments:'{"file_path":"a.txt","content":"ok"}'}
+    ],usage:{input_tokens:100,output_tokens:15,input_tokens_details:{cached_tokens:60}}}}
+  ]
+  const incomplete={json:{id:'resp_2',model:'gpt-5',status:'incomplete',incomplete_details:{reason:'max_output_tokens'},output:[
+    {type:'function_call',call_id:'call_2',name:'Write',arguments:'{"file_path":"cut'}
+  ],usage:{input_tokens:20,output_tokens:10}}}
+  const final={json:{id:'resp_3',model:'gpt-5',status:'completed',output:[
+    {type:'message',content:[{type:'output_text',text:'done'}]}
+  ],usage:{input_tokens:30,output_tokens:5}}}
+  const o=await mock(t,{events,done:true},incomplete,final)
+  const l=loop(t,{...o,provider:'responses',mode:'acceptEdits'})
+  assert.equal(await l.turn('write'), 'done')
+  assert.ok(o.requests.every(r=>r.url==='/provider/v1/responses'))
+  assert.equal(l.billing.cache_read,60)
+  assert.equal(l.billing.input,90)
+  assert.match(o.requests[2].body.input.at(-1).output,/max_tokens/)
+  assert.equal(new OpenAIResponses({...o,baseURL:'https://example.invalid/v1/responses'}).baseURL,'https://example.invalid/v1/responses')
+})
+test('v8 Edit preserves pure CRLF when single-line old_string becomes multiline, NotebookEdit and Read token cap',async t=>{
+  const s=new Session({cwd:tmp(t)}),crlf=path.join(s.cwd,'crlf.txt'),nb=path.join(s.cwd,'demo.ipynb')
+  save(crlf,'first\r\nsecond\r\n')
+  await fileTool(s,'Read',{file_path:crlf})
+  await fileTool(s,'Edit',{file_path:crlf,old_string:'second',new_string:'two\nthree'})
+  assert.equal(fs.readFileSync(crlf,'utf8'),'first\r\ntwo\r\nthree\r\n')
+  save(nb,JSON.stringify({cells:[{id:'c1',cell_type:'code',source:['x = 1\n'],metadata:{},outputs:[],execution_count:null}],nbformat:4,nbformat_minor:5}))
+  const r:any=await fileTool(s,'Read',{file_path:nb})
+  assert.equal(r.startLine,1);assert.equal(r.numLines,1)
+  const l=loop(t,{cwd:s.cwd,mode:'acceptEdits'})
+  await l.tool(use('ToolSearch',{query:'select:NotebookEdit'}))
+  l.session.readFileState.set(nb,s.readFileState.get(nb))
+  const ne=await l.tool(use('NotebookEdit',{notebook_path:nb,cell_id:'c1',new_source:'x = 2\ny = 3'}))
+  assert.equal(ne.is_error,false)
+  assert.match(fs.readFileSync(nb,'utf8'),/x = 2/)
+  const huge=path.join(s.cwd,'huge.txt')
+  save(huge,Array.from({length:2500},(_,i)=>'line-'+i+' '+'x'.repeat(50)).join('\n'))
+  const capped:any=await fileTool(s,'Read',{file_path:huge})
+  assert.equal(capped.truncatedByTokenCap,true)
+  assert.equal(capped.isPartialView,true)
+  const full:any=await fileTool(s,'Read',{file_path:huge,allow_large:true})
+  assert.equal(full.isPartialView,false)
+})
+test('v8 CLI flags --allowedTools Bash(git *), --disallowedTools, --tools, --mcp-config, --strict-mcp-config, -c, -r, --max-turns 0',async t=>{
+  const cwd=tmp(t),o=await mock(t,ok,ok,ok)
+  save(path.join(cwd,'.mcp.json'),JSON.stringify({mcpServers:{ignored:{url:'http://127.0.0.1:1'}} }))
+  const mcp=await mock(t,{json:{id:1,result:{}}},{json:{}},{json:{id:3,result:{tools:[{name:'ping',inputSchema:{type:'object'}}]}}})
+  const out=await cli(cwd,o,['-p','--output-format=json','--tools=Read,Bash','--allowedTools','Bash(git *) Edit',
+    '--disallowedTools','Bash(git push *)','--max-turns','0','--mcp-config',JSON.stringify({srv:{url:mcp.baseURL,subscribe:false}}),
+    '--strict-mcp-config','--exclude-dynamic-system-prompt-sections','--fallback-model','backup','-n','named-sess','hello'])
+  const res=JSON.parse(out)
+  assert.equal(res.result,'done')
+  const tools=o.requests[0].body.tools.map((t:any)=>t.name)
+  const sys=JSON.stringify(o.requests[0].body.system)
+  assert.ok(tools.includes('Read')&&!tools.includes('Write')&&sys.includes('mcp__srv__ping')&&!sys.includes('ignored'))
+  assert.ok(!JSON.stringify(o.requests[0].body.system).includes('Working directory:'))
+  assert.match(o.requests[0].body.messages[0].content[0].text,/Working directory:/)
+  assert.equal(permission('Bash',{command:'git diff src/a.ts'},{cwd,permissions:{allow:['Bash(git *)'],deny:['Bash(git push *)']}}).action,'allow')
+  assert.equal(permission('Bash',{command:'git push origin main'},{cwd,permissions:{allow:['Bash(git *)'],deny:['Bash(git push *)']}}).action,'deny')
+  const cont=JSON.parse(await cli(cwd,o,['-p','-c','--output-format=json','again']))
+  assert.equal(cont.session_id,res.session_id)
+  const byName=JSON.parse(await cli(cwd,o,['-p','-r','named-sess','--output-format=json','third']))
+  assert.equal(byName.session_id,res.session_id)
+})
+test('v8 nested rules, add-dir instructions, DISABLE_COMPACT, reactive compaction, TaskUpdate deleted, Enter/ExitWorktree & new hooks',async t=>{
+  const cwd=tmp(t),extra=tmp(t)
+  save(path.join(cwd,'.claude/rules/nested/sec.md'),'nested-rule')
+  save(path.join(extra,'CLAUDE.md'),'extra-claude-md')
+  const fired:string[]=[]
+  const hooks=Object.fromEntries(['InstructionsLoaded','DirectoryAdded','TaskCreated','TaskCompleted','PostModelSwitch','PermissionDenied','SessionEnd','CwdChanged']
+    .map(k=>[k,[(d:any)=>{fired.push(k)}]]))
+  const o=await mock(t,error('prompt is too long',400),message(say('summary')),
+    message(use('ToolSearch',{query:'select:TaskCreate,TaskUpdate,EnterWorktree,ExitWorktree'})),
+    message(use('TaskCreate',{subject:'t1',description:'d'}),use('TaskUpdate',{taskId:'1',status:'completed'})),
+    message(use('TaskUpdate',{taskId:'1',status:'deleted'})),
+    message(use('EnterWorktree',{name:'wt1'})),
+    message(use('ExitWorktree',{action:'remove',discard_changes:true})),
+    ok)
+  const l=loop(t,{...o,cwd,addDir:[extra],mode:'bypassPermissions',hooks})
+  assert.match(l.o.snapshot.instructions,/nested-rule.*extra-claude-md/s)
+  await l.turn('go')
+  assert.deepEqual(l.tools.graph.run('TaskList',{}),[])
+  await l.switchModel('next-model')
+  const denied=await l.tool(use('Write',{file_path:'../outside',content:'x'}))
+  assert.equal(denied.is_error,true)
+  assert.match(denied.content,/outside/)
+  await l.close()
+  for(const ev of ['InstructionsLoaded','DirectoryAdded','TaskCreated','TaskCompleted','PostModelSwitch','PermissionDenied','SessionEnd','CwdChanged']){
+    assert.ok(fired.includes(ev),'missing hook '+ev)
+  }
+  const c=new Compactor()
+  process.env.DISABLE_AUTO_COMPACT='1'
+  try{
+    const msg=[{role:'user' as const,content:[{type:'text',text:'hi'}]}]
+    assert.equal(await c.run(msg,1,()=>{throw Error('should not run')},false),msg)
+  }finally{delete process.env.DISABLE_AUTO_COMPACT}
+})
+
+test('v9 Agent Teams: TeamCreate, persistent teammate, TeammateIdle hook, SendMessage mailbox, ListAgents, TaskStop, TeamDelete',async t=>{
+  const cwd=tmp(t)
+  let idleHooks=0
+  const o=await mock(t,
+    message(use('SendMessage',{to:'team-lead',message:'initial report'})),
+    message(say('done with initial')),
+    message(say('acknowledged idle feedback')),
+    message(say('processed wakeup ping'))
+  )
+  const l=loop(t,{...o,cwd,mode:'bypassPermissions',hooks:{
+    TeammateIdle:[(d:any)=>{
+      idleHooks++
+      if(idleHooks===1)return {decision:'block',reason:'also summarize risks'}
+      return {}
+    }]
+  }})
+  await l.tool(use('ToolSearch',{query:'select:TeamCreate,TeamDelete,ListAgents,SendMessage,TaskStop'}))
+  const created=JSON.parse((await l.tool(use('TeamCreate',{team_name:'alpha',description:'team alpha'}))).content)
+  assert.equal(created.team_name,'alpha')
+  const spawned=JSON.parse((await l.tool(use('Agent',{name:'worker',team_name:'alpha',prompt:'inspect repo'}))).content)
+  assert.equal(spawned.status,'teammate_spawned')
+  assert.equal(spawned.name,'worker')
+  // Wait for teammate to finish initial turn + exit-2 TeammateIdle re-prompt and reach idle
+  for(let i=0;i<80;i++){
+    const entry=l.teammates.get(spawned.agent_id)
+    if(entry?.status==='idle'&&idleHooks>=2)break
+    await new Promise(r=>setTimeout(r,25))
+  }
+  assert.ok(idleHooks>=2,'expected TeammateIdle exit-2 re-prompt')
+  assert.ok((l.o.mail.get('main')||[]).some((m:any)=>String(m.message||'').includes('initial report')))
+  const listed=JSON.parse((await l.tool(use('ListAgents',{}))).content)
+  assert.equal(listed.agents.length,1)
+  assert.equal(listed.agents[0].name,'worker')
+  const sent=JSON.parse((await l.tool(use('SendMessage',{to:'worker',message:'wake up now'}))).content)
+  assert.equal(sent.delivered,true)
+  for(let i=0;i<80;i++){
+    if(o.requests.length>=4&&l.teammates.get(spawned.agent_id)?.status==='idle')break
+    await new Promise(r=>setTimeout(r,25))
+  }
+  assert.equal(o.requests.length,4)
+  const stopped=JSON.parse((await l.tool(use('TaskStop',{task_id:'worker'}))).content)
+  assert.equal(stopped.status,'stopped')
+  const deleted=JSON.parse((await l.tool(use('TeamDelete',{}))).content)
+  assert.equal(deleted.deleted,true)
+  assert.equal(fs.existsSync(path.join(cwd,'.clone','teams','alpha')),false)
+})
+
+test('v9 CronCreate/List/Delete, durable scheduled_tasks.json, ScheduleWakeup & /loop /schedule',async t=>{
+  const cwd=tmp(t)
+  const o=await mock(t,ok)
+  const l=loop(t,{...o,cwd,mode:'bypassPermissions'})
+  await l.tool(use('ToolSearch',{query:'select:CronCreate,CronList,CronDelete,ScheduleWakeup'}))
+  const cr=JSON.parse((await l.tool(use('CronCreate',{cron:'*/5 * * * *',prompt:'check ci',durable:true}))).content)
+  assert.equal(cr.recurring,true)
+  assert.ok(fs.existsSync(path.join(cwd,'.claude','scheduled_tasks.json')))
+  const lst=JSON.parse((await l.tool(use('CronList',{}))).content)
+  assert.equal(lst.jobs.length,1)
+  assert.equal(lst.jobs[0].id,cr.id)
+  const wk=JSON.parse((await l.tool(use('ScheduleWakeup',{delaySeconds:2,prompt:'resume'}))).content)
+  assert.ok(wk.scheduledFor>0&&wk.clampedDelaySeconds===2)
+  const del=JSON.parse((await l.tool(use('CronDelete',{id:cr.id}))).content)
+  assert.equal(del.id,cr.id)
+  assert.deepEqual(JSON.parse((await l.tool(use('CronList',{}))).content).jobs,[])
+  const out=await cli(cwd,o,[],'/loop 15m check logs\n/schedule list\n/schedule delete nonexistent\n/exit\n')
+  assert.match(out,/"cron":\s*"\*\/15 \* \* \* \*"/)
+})
+
+test('v9 Local stdio LSP client (.lsp.json) supports hover, definition & symbols and closes cleanly',async t=>{
+  const cwd=tmp(t)
+  const srv=path.join(cwd,'mock-lsp.mjs')
+  save(srv,`
+    let buf = Buffer.alloc(0);
+    process.stdin.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const idx = buf.indexOf('\\r\\n\\r\\n');
+        if (idx < 0) break;
+        const head = buf.slice(0, idx).toString('utf8');
+        const m = /Content-Length:\\s*(\\d+)/i.exec(head);
+        if (!m) break;
+        const len = Number(m[1]);
+        if (buf.length < idx + 4 + len) break;
+        const body = JSON.parse(buf.slice(idx + 4, idx + 4 + len).toString('utf8'));
+        buf = buf.slice(idx + 4 + len);
+        if (body.id === undefined) continue;
+        let result = null;
+        if (body.method === 'initialize') result = { capabilities: { hoverProvider: true, definitionProvider: true, documentSymbolProvider: true } };
+        else if (body.method === 'textDocument/hover') result = { contents: { kind: 'markdown', value: 'function greet(): string' } };
+        else if (body.method === 'textDocument/definition') result = [{ uri: body.params.textDocument.uri, range: { start: { line: 0, character: 9 }, end: { line: 0, character: 14 } } }];
+        else if (body.method === 'textDocument/documentSymbol') result = [{ name: 'greet', kind: 12, range: { start: { line: 0, character: 0 }, end: { line: 0, character: 30 } }, selectionRange: { start: { line: 0, character: 9 }, end: { line: 0, character: 14 } } }];
+        const payload = JSON.stringify({ jsonrpc: '2.0', id: body.id, result });
+        process.stdout.write('Content-Length: ' + Buffer.byteLength(payload) + '\\r\\n\\r\\n' + payload);
+      }
+    });
+  `)
+  save(path.join(cwd,'.lsp.json'),JSON.stringify({ts:{command:process.execPath,args:[srv],extensionToLanguage:{'.ts':'typescript'}}}))
+  save(path.join(cwd,'a.ts'),'export function greet(){ return "hi" }\n')
+  const o=await mock(t,ok)
+  const l=loop(t,{...o,cwd,mode:'bypassPermissions'})
+  await l.tool(use('ToolSearch',{query:'select:LSP'}))
+  const hover=JSON.parse((await l.tool(use('LSP',{operation:'hover',filePath:'a.ts',line:1,character:17}))).content)
+  assert.match(JSON.stringify(hover),/function greet/)
+  const def=JSON.parse((await l.tool(use('LSP',{operation:'goToDefinition',filePath:'a.ts',line:1,character:17}))).content)
+  const defList=JSON.parse(def.result)
+  assert.ok(Array.isArray(defList)&&defList.length===1)
+  const syms=JSON.parse((await l.tool(use('LSP',{operation:'documentSymbol',filePath:'a.ts',line:1,character:1}))).content)
+  const symsList=JSON.parse(syms.result)
+  assert.equal(symsList[0].name,'greet')
+  await l.close()
+})
+
+test('v9 Plugins, built-in skills, new CLI flags/subcommands, btw, copy, rename, resume & restricted mode',async t=>{
+  const cwd=tmp(t),extra=tmp(t),plug=path.join(cwd,'my-plug')
+  save(path.join(plug,'.claude-plugin/plugin.json'),JSON.stringify({name:'my-plug',version:'1.0.0',description:'test plugin'}))
+  save(path.join(plug,'skills/p-skill/SKILL.md'),'---\ndescription: plugin skill\n---\nPlugin body $ARGUMENTS')
+  save(path.join(plug,'agents/p-agent.md'),'---\ndescription: plugin agent\n---\nYou are a plugin agent.')
+  const o=await mock(t,message(say('first reply')),message(say('side answer')),message(say('reviewed code')))
+
+  assert.equal(JSON.parse(await cli(cwd,o,['plugin','validate',plug])).valid,true)
+  assert.match(await cli(cwd,o,['--plugin-dir',plug,'skills']),/p-skill/)
+  assert.match(await cli(cwd,o,['--plugin-dir',plug,'agents']),/p-agent/)
+
+  // Restricted mode refuses bypassPermissions
+  await cli(cwd,o,['--restricted','--dangerously-skip-permissions','-p','hi'],'',1)
+
+  // mcp add with transport + headers, get, reset-project-choices, serve
+  await cli(cwd,o,['mcp','add','-t','http','-H','Authorization: Bearer tok','-H','X-Custom: val123','remote','https://example.com/mcp'])
+  const got=JSON.parse(await cli(cwd,o,['mcp','get','remote']))
+  assert.equal(got.type,'http')
+  assert.equal(got.headers.Authorization,'[REDACTED]')
+  assert.equal(got.headers['X-Custom'],'val123')
+  await cli(cwd,o,['mcp','reset-project-choices'])
+  const srvOut=await cli(cwd,o,['mcp','serve'],JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\n')
+  assert.match(srvOut,/"serverInfo":\{"name":"slim-cc"/)
+
+  // Full REPL commands + /btw + /copy + /rename + /add-dir + /cd + /review + stream-json replay
+  const out=await cli(cwd,o,['--plugin-dir',plug],
+    'hello\n/btw side q\n/copy\n/rename alpha-sess\n/effort xhigh\n/fast on\n/theme light\n/vim on\n/debug hooks\n/allowed-tools add Bash(echo *)\n/autocompact 150000\n/add-dir '+extra+'\n/todos\n/tasks\n/stats\n/plugin list\n/reload-plugins\n/review src\n/quit\n')
+  assert.match(out,/side answer/)
+  assert.match(out,/"chars":\s*11/)
+  assert.match(out,/"name":\s*"alpha-sess"/)
+  assert.match(out,/"effort":\s*"xhigh"/)
+  assert.match(out,/"fastMode":\s*true/)
+  assert.match(out,/"theme":\s*"light"/)
+  assert.match(out,/"vimMode":\s*true/)
+  assert.match(out,/reviewed code/)
+
+  // Resume by name in REPL & check replay-user-messages in stream-json
+  const resOut=await cli(cwd,o,[],'/resume\n/resume alpha-sess\n/exit\n')
+  assert.match(resOut,/"name":\s*"alpha-sess"/)
+
+  const o2=await mock(t,ok)
+  const sj=await cli(cwd,o2,['-p','--input-format','stream-json','--output-format','stream-json','--replay-user-messages','--betas','interleaved-thinking'],
+    JSON.stringify({type:'user',content:'ping'})+'\n')
+  assert.match(sj,/"type":"user"/)
+  assert.equal(o2.requests[0].headers['anthropic-beta'],'interleaved-thinking')
+})
+
+
