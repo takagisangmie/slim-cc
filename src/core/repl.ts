@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {spawnSync} from 'node:child_process'
+import {repositoryDiff} from './repositories.ts'
 import {sessions} from './session.ts'
 import {canonical,effortLevel,inside} from './shared.ts'
 import {redact,safeJSON,streamBoundary} from './guardrails.ts'
@@ -142,7 +143,8 @@ async function browse(loop:Loop,arg:string){
 }
 export async function approval(question:Function,cwd:string,name:string,input:any,reason:string,grantable=true){
   const menu='[y] once / '+(grantable?'[s] allow session (same input) / ':'')+'[e] edit input / [n] deny (or type reason) '
-  const answer=(await question(redact(name+' '+safeJSON(input)+' in '+cwd+' ('+reason+') '+menu))).trim()
+  const answer=(await question(redact(name+' '+safeJSON(input)+' in '+cwd+' ('+reason+') '+menu),false,true)).trim()
+  if(/^\x18[dD]$/.test(answer))return {action:'deny',reason:'User declined. Continue without this action.'}
   if(/^y(es)?$/i.test(answer))return {action:'once'}
   if(grantable&&/^s$/i.test(answer))return {action:'session'}
   if(/^e$/i.test(answer)){
@@ -203,7 +205,7 @@ export async function command(loop:Loop,entry:string,print:Function){
       break
     }
     case '/memory':print({files:o.snapshot.files,memory:o.snapshot.memory});break
-    case '/diff':print(palette(o.outputFormat).diff(s.diff(o.roots)||'No tracked changes'));break
+    case '/diff':print(palette(o.outputFormat).diff(repositoryDiff(s,o.roots)));break
     case '/clear':
       s.clear()
       loop.contexts=[];loop.mcpQueue=[];loop.pending=undefined

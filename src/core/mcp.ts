@@ -1,10 +1,12 @@
 import {spawn} from 'node:child_process'
 import {createInterface} from 'node:readline'
-import {childEnv,positive,type Schema} from './shared.ts'
+import {frontmatter} from './skills.ts'
+import {childEnv,positive,sha,type Schema} from './shared.ts'
 import {safeJSON,redact} from './guardrails.ts'
 import {killTree} from '../tools/shell.ts'
 
 export const mcpLimit=()=>positive(process.env.MAX_MCP_OUTPUT_TOKENS,25000)
+const extension='io.modelcontextprotocol/skills'
 const record=(v:any)=>v!==null&&typeof v==='object'&&!Array.isArray(v)
 const kinds=new Set(['object','array','string','integer','number','boolean','null'])
 function schema(value:any,depth=0):boolean{
@@ -41,6 +43,8 @@ export class MCP {
   connected=false
   connecting?:Promise<Schema[]>
   tools:Schema[]=[]
+  appTools:Schema[]=[]
+  skills=new Map<string,any>()
   onTools?:(tools:Schema[])=>void
   capabilities:any={}
   events:any[]=[]
@@ -108,12 +112,12 @@ export class MCP {
       const headers:any={'content-type':'application/json',accept:'application/json, text/event-stream',...this.headers()}
       if(method!=='initialize')headers['MCP-Protocol-Version']='2025-03-26'
       const response=await fetch(this.config.url,{method:'POST',headers,body:msg,redirect:'error',signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(30000)])})
-      if(!response.ok)throw Error('MCP HTTP '+response.status)
+      if(!response.ok){void response.body?.cancel().catch(()=>{});throw Error('MCP HTTP '+response.status)}
       this.session=response.headers.get('Mcp-Session-Id')||this.session
       const sse=response.headers.get('content-type')?.includes('text/event-stream')
       if(notify){
         if(sse)void this.stream(response).catch(()=>{})
-        else await response.body?.cancel()
+        else void response.body?.cancel().catch(()=>{})
         return
       }
       res=sse?await this.stream(response,id):await response.json()
@@ -151,7 +155,11 @@ export class MCP {
     if(res?.error||res?.id!==id)throw Error(res?.error?.message||'Invalid MCP response')
     return res.result
   }
-  async list(server=this.server){
+  async list(server=this.server,options:{asApp?:boolean}={}){
+    await this.ensureConnected(server)
+    return options.asApp?this.appTools:this.tools
+  }
+  async ensureConnected(server:string){
     this.controller.signal.throwIfAborted()
     if(this.connected)return this.tools
     if(this.connecting)return this.connecting
@@ -176,10 +184,10 @@ export class MCP {
   }
   async initialize(){
     const server=this.server
-    const init=await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'slim-cc',version:'2.1.351-slim.10'}})
+    const init=await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:this.config.disableDirectMcpSkills?{}:{extensions:{[extension]:{}}},clientInfo:{name:'slim-cc',version:'2.1.353-slim.1'}})
     this.capabilities=init?.capabilities||{}
     await this.rpc('notifications/initialized',{},true)
-    const tools:Schema[]=[]
+    const tools:Schema[]=[],appTools:Schema[]=[]
     const supports=Object.keys(this.capabilities)
     // Older servers omit capabilities altogether. Resource-only servers may omit tools.
     if(!supports.length||this.capabilities.tools){
@@ -188,15 +196,59 @@ export class MCP {
           this.warn('Skipped malformed tool schema at index '+index)
           continue
         }
-        tools.push({name:'mcp__'+server+'__'+t.name,description:t.description||t.name,input_schema:t.inputSchema,isDeferred:true})
+        const visible=t._meta?.ui?.visibility??t._meta?.['ui/visibility']
+        const appOnly=t.asApp===true||t._meta?.asApp===true||this.config.asApp===true
+        const schema={name:'mcp__'+server+'__'+t.name,description:t.description||t.name,input_schema:t.inputSchema,
+          isDeferred:!(t._meta?.['anthropic/alwaysLoad']??this.config.alwaysLoad)}
+        if(!appOnly&&(visible===undefined||Array.isArray(visible)&&visible.includes('model')))tools.push(schema)
+        if(visible===undefined||Array.isArray(visible)&&visible.includes('app'))appTools.push(schema)
       }
     }
+    this.skills.clear()
+    const caps=this.capabilities
+    if(!this.config.disableDirectMcpSkills&&(caps.extensions?.[extension]||caps.experimental?.[extension]||caps.experimental?.skills||caps.skills)){
+      try{
+        for(const entry of (await this.pages('skills')).slice(0,100)){
+          const meta=entry?.frontmatter??entry
+          if(typeof meta?.name!=='string'||!/^[\w.-]{1,128}$/.test(meta.name))continue
+          const name=server.replace(/[^\w-]/g,'_')+':'+meta.name
+          if(entry.uri!==undefined&&(typeof entry.uri!=='string'||!entry.uri.endsWith('/SKILL.md')))continue
+          this.skills.set(name,{name,server,entry,path:entry.uri||'mcp://'+server+'/'+meta.name,
+            description:typeof meta.description==='string'?meta.description.slice(0,512):''})
+        }
+      }catch(e:any){this.warn('Skill discovery failed: '+e.message)}
+    }
     if(!this.config.url&&!this.proc)throw Error('MCP disconnected')
+    this.appTools=appTools
     this.tools=tools
     this.onTools?.(tools)
     this.connected=true
     if(this.config.url&&this.config.subscribe!==false)void this.subscribe()
     return tools
+  }
+  async skill(name:string,args=''){
+    await this.list()
+    const skill=this.skills.get(name)
+    if(!skill)throw Error('MCP skill unavailable: '+name)
+    const {entry}=skill
+    let raw
+    if(entry.uri){
+      const response=await this.read(entry.uri)
+      raw=response.contents?.find((v:any)=>v.uri===entry.uri)?.text
+      if(typeof raw!=='string')throw Error('Missing or oversized MCP skill resource')
+      if(Array.isArray(entry.resources)){
+        const file=entry.resources.find((f:any)=>f.uri===entry.uri)
+        if(file?.digest!=='sha256:'+sha(raw)||file.size!==Buffer.byteLength(raw))throw Error('MCP skill integrity mismatch')
+      }
+    }else{
+      const data=await this.rpc('skills/get',{name:entry.name})
+      raw=data?.skill?.content??data?.content
+    }
+    if(typeof raw!=='string'||!raw.trim()||Buffer.byteLength(raw)>mcpLimit()*4)throw Error('Invalid MCP skill content')
+    const {meta,body}=frontmatter(raw)
+    if(entry.frontmatter&&(meta.name!==entry.frontmatter.name||meta.description!==entry.frontmatter.description))
+      throw Error('MCP skill metadata changed')
+    return body.trim().replace(/\$ARGUMENTS/g,()=>args)
   }
   async resources(){await this.list();return this.pages('resources')}
   async prompts(){await this.list();return this.pages('prompts')}

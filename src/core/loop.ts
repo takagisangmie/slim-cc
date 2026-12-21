@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
+import {reviewStack} from './repositories.ts'
 import {settingsFor} from './config.ts'
 import {schemaError} from './schema.ts'
 import {Session} from './session.ts'
@@ -11,15 +12,22 @@ import {discoverAgents,discoverSkills,loadSkill,extraDirectories} from './skills
 import {noReplay} from '../providers/transport.ts'
 import {Tools,validate} from '../tools/index.ts'
 import {agents,worktree} from '../tools/tasks.ts'
-import {Compactor,threshold,reserve} from './compaction.ts'
+import {Compactor,threshold,reserve,summaryMessages} from './compaction.ts'
 import {assemble,reminder,snapshot} from './prompt-assembler.ts'
 import {Hooks} from './hooks.ts'
 import {permission,readOnly,modes} from './permissions.ts'
 import {redact} from './guardrails.ts'
-import {sha,positive,effortLevel,outputLimit,labels,template,tokens,executable,childEnv,type Message} from './shared.ts'
+import {sha,positive,effortLevel,outputLimit,labels,tokens,executable,childEnv,type Message,type Schema} from './shared.ts'
 
 export function subagentLimit(env=process.env,memory=os.totalmem()){
   return positive(env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS,memory<=4*1024**3?32:64)
+}
+function directoryKey(cwd:string){
+  try{
+    const st=fs.statSync(cwd,{bigint:true})
+    if(st.isDirectory())return st.dev+':'+st.ino
+  }catch{}
+  throw Error('Working directory unavailable: '+cwd+'. It may have moved or been removed. Use /cd to select an existing directory.')
 }
 const builtinSkills:Record<string,{description:string,body:string}>={
   review:{description:'Review local changes or current branch for bugs, regressions, and style issues',
@@ -68,6 +76,9 @@ export class Loop {
   hooks:Hooks
   diagnostics:any[]=[]
   billing:any
+  directory:string
+  earlierResults:string[]=[]
+  background=new Set<string>()
   turns=0
   started=false
   ended=false
@@ -88,11 +99,12 @@ export class Loop {
     const maxTokens=outputLimit(opts.maxTokens)
     this.session=new Session(opts)
     const s=this.session
+    this.directory=directoryKey(s.cwd)
     const extra=extraDirectories(s.cwd,opts)
     const rawTurns=opts.maxTurns
     const maxTurns=rawTurns===0||rawTurns===undefined?Infinity:rawTurns
     this.o={mode:'default',maxBudgetUsd:Infinity,mail:new Map(),...opts,maxTurns,maxTokens,
-      contextWindow:positive(opts.contextWindow??process.env.CLAUDE_CONTEXT_WINDOW,500000),cwd:s.cwd,sessionId:s.id,
+      contextWindow:positive(opts.contextWindow??process.env.CLAUDE_CONTEXT_WINDOW,500000),cwd:s.cwd,sessionId:s.id,sessionRoot:s.root,
       addDir:extra,roots:[s.cwd,...extra]}
     const defs=this.o.agentDefinitions=opts.agentDefinitions||discoverAgents(s.cwd,opts.agents,extra,this.o.pluginAgentRoots,!!this.o.safeMode)
     if(opts.agent&&!opts.depth){
@@ -165,12 +177,13 @@ export class Loop {
     await this.hook('PostModelSwitch',{from:prev,to:model})
   }
   async addDirectory(dir:string){
-    const extra=extraDirectories(this.session.cwd,[...this.o.addDir,dir])
+    const extra=extraDirectories(this.session.cwd,{addDir:[...this.o.addDir,dir]})
     const added=extra.filter(d=>!this.o.addDir.includes(d))
     this.o.addDir=extra
     this.o.roots=[this.session.cwd,...extra]
     this.o.snapshot=snapshot(this.session,this.o)
     this.o.skills=this.o.disableSlashCommands?new Map():discoverSkills(this.session.cwd,extra,this.o.pluginSkillRoots,!!this.o.safeMode)
+    this.tools.syncSkills()
     this.o.agentDefinitions=discoverAgents(this.session.cwd,this.o.agents,extra,this.o.pluginAgentRoots,!!this.o.safeMode)
     for(const d of added)await this.hook('DirectoryAdded',{directory:d,source:'slash_command'})
     await this.hook('InstructionsLoaded',{files:this.o.snapshot.files})
@@ -182,11 +195,13 @@ export class Loop {
     if(!st.isDirectory())throw Error('Not a directory: '+targetDir)
     const prev=this.session.cwd
     const next=fs.realpathSync.native(targetDir)
+    this.directory=directoryKey(next)
     this.session.cwd=next
     this.o.cwd=next
     this.o.roots=[next,...(this.o.addDir||[])]
     this.o.snapshot=snapshot(this.session,this.o)
     this.o.skills=this.o.disableSlashCommands?new Map():discoverSkills(next,this.o.addDir,this.o.pluginSkillRoots,!!this.o.safeMode)
+    this.tools.syncSkills()
     this.o.agentDefinitions=discoverAgents(next,this.o.agents,this.o.addDir,this.o.pluginAgentRoots,!!this.o.safeMode)
     await this.hook('CwdChanged',{old_cwd:prev,new_cwd:next})
     await this.hook('InstructionsLoaded',{files:this.o.snapshot.files})
@@ -202,6 +217,7 @@ export class Loop {
     this.tools.lsp.configs=refreshed.lspServers||{}
     this.hooks.config=refreshed.hooks||{}
     this.o.skills=this.o.disableSlashCommands?new Map():discoverSkills(this.session.cwd,this.o.addDir,this.o.pluginSkillRoots,!!this.o.safeMode)
+    this.tools.syncSkills()
     this.o.agentDefinitions=discoverAgents(this.session.cwd,this.o.agents,this.o.addDir,this.o.pluginAgentRoots,!!this.o.safeMode)
     return {plugins:this.o.plugins||[],skills:this.o.skills.size,agents:this.o.agentDefinitions.size}
   }
@@ -245,13 +261,23 @@ export class Loop {
     this.check()
     return response
   }
+  // Normal turns and summaries must serialize the same prefix, including discovered tools.
+  requestPrefix(ctx:any,prompt:ReturnType<typeof assemble>,pool:Schema[],maxTokens:number){
+    const o=this.o
+    if(o.jsonSchema!==undefined)prompt.system.push(text('Return only valid JSON in your final answer, without Markdown. Follow this JSON Schema: '+JSON.stringify(o.jsonSchema)))
+    return {model:ctx.model||o.agentModel||this.provider.model,max_tokens:maxTokens,
+      system:prompt.system,tools:pool.map(({isDeferred,...t})=>t)}
+  }
   async compact(c=new Compactor(),ctx:any={},manual=true,focus=''){
     const s=this.session
     const messages=await c.run(s.messages,this.turns,async (history:Message[])=>{
       await this.hook('PreCompact',{trigger:manual?'manual':'auto'})
-      const system=template('summary.md')+(focus?'\nSummary focus requested by the user: '+focus:'')
-      const payload=history.at(-1)?.role==='assistant'?[...history,{role:'user' as const,content:[text('Summarize the conversation above according to your instructions.')]}]:history
-      const summary=await this.request({system,messages:payload,max_tokens:4096},{...ctx,event:undefined})
+      const pool=this.tools.pool()
+      const prompt=assemble(s,this.o,pool.map(t=>t.name))
+      const headers=this.requestPrefix(ctx,prompt,pool,4096)
+      const messages=summaryMessages(history,focus)
+      if(prompt.first)messages[0].content.unshift(text(prompt.first))
+      const summary=await this.request({...headers,messages},{...ctx,event:undefined})
       if(summary.stop_reason==='max_tokens')throw Error('Incomplete summary: max_tokens')
       return prose(summary)
     },manual)
@@ -269,17 +295,14 @@ export class Loop {
     const messages=structuredClone(s.messages)
     mark('records')
     const pool=this.tools.pool(),names=pool.map(t=>t.name),key=names.join(',')
-    const make=(names:string[])=>assemble(s,o,names,[...this.tools.jobs.active.keys()])
-    let prompt=make(this.lastPool?this.lastPool.split(','):names)
+    const prompt=assemble(s,o,names,[...this.tools.jobs.active.keys()])
     if(this.lastPool&&key!==this.lastPool){
-      const t=performance.now()
-      prompt=make(names)
-      d.system_prompt_rebuild=performance.now()-t
+      d.system_prompt_rebuild=performance.now()-prev
       this.emit('system',{subtype:'system_prompt_rebuild',tools:names})
     }
     this.lastPool=key
     mark('system')
-    const headers={model:ctx.model||o.agentModel||this.provider.model,max_tokens:o.maxTokens}
+    const headers=this.requestPrefix(ctx,prompt,pool,o.maxTokens)
     mark('headers')
     if(prompt.first)messages[0].content.unshift(text(prompt.first))
     mark('cache_break_record')
@@ -291,8 +314,7 @@ export class Loop {
     ctx.event=(event:any)=>this.emit('stream_event',{event})
     ctx.onRetry=(info:any)=>this.emit('system',{subtype:'model_retry',...info})
     mark('retry_setup')
-    const body={...headers,system:prompt.system,messages,tools:pool.map(({isDeferred,...t})=>t)}
-    if(o.jsonSchema!==undefined)body.system.push(text('Return only valid JSON in your final answer, without Markdown. Follow this JSON Schema: '+JSON.stringify(o.jsonSchema)))
+    const body={...headers,messages}
     mark('sent_build')
     this.diagnostics.push(d)
     mark('record_attempt')
@@ -300,7 +322,11 @@ export class Loop {
     this.emit('request_build',d)
     return body
   }
+  checkDirectory(){
+    if(this.directory!==directoryKey(this.session.cwd))throw Error('Working directory replaced. Select the intended directory with /cd before starting an agent.')
+  }
   async delegate(i:any){
+    this.checkDirectory()
     const type=i.subagent_type||'general-purpose'
     const def=this.o.agentDefinitions.get(type)
     if(i.name&&(i.team_name||this.tools.teams.activeTeam)){
@@ -355,6 +381,7 @@ export class Loop {
       let child:Loop|undefined
       try{
         await this.hook('SubagentStart',{agent_type:member.name,agent_id:agentId})
+        this.checkDirectory()
         child=new Loop({...o,cwd:this.session.cwd,depth:(o.depth||0)+1,agentName:member.name,isTeammate:true,teamName,
           permissions:o.permissions?{...o.permissions,additionalDirectories:[]}:undefined,
           sessionId:undefined,sessionName:undefined,noSessionPersistence:true,attachments:undefined,
@@ -463,13 +490,19 @@ export class Loop {
   }
   async skill(name:string,args?:string,final=false,images:any[]=[]){
     if(this.o.skills.has(name)){
-      const content=loadSkill(this.o.skills,name,args)
       const skill=this.o.skills.get(name)
+      if(skill.server)return (await this.tools.client(skill.server)).skill(name,args)
+      const content=loadSkill(this.o.skills,name,args)
       if(skill.context!=='fork')return content
       if((this.o.depth||0)>=3)throw Error('Skill depth limit reached')
       const def={model:skill.model,effort:skill.effort,tools:skill['allowed-tools']}
       const child=await this.runAgent({prompt:content,jsonSchema:final?this.o.jsonSchema:undefined,images},'skill:'+name,def,this.controller?.signal)
       return child.result
+    }
+    if(!this.o.disableSlashCommands&&name==='code-review'){
+      if(args?.trim()==='--stack')return reviewStack(this.session.cwd)
+      if(args?.includes('--'))throw Error('Use /code-review [--stack] for a local review.')
+      name='review'
     }
     const builtin=!this.o.disableSlashCommands&&builtinSkills[name]
     if(!builtin)throw Error('Unknown skill '+name)
@@ -488,8 +521,9 @@ export class Loop {
     let child:Loop|undefined,workspace:ReturnType<typeof worktree>|undefined
     await this.hook('SubagentStart',{agent_type:type})
     try{
+      this.checkDirectory()
       if(isolated){
-        workspace=worktree(this.session.cwd,this.session.dir,{baseRef:o.worktree?.baseRef})
+        workspace=worktree(this.session.cwd,{baseRef:o.worktree?.baseRef})
         await this.hook('WorktreeCreate',{worktree_path:workspace.path,backend:workspace.backend})
       }
       child=new Loop({...o,cwd:workspace?.path||this.session.cwd,depth:(o.depth||0)+1,agentName:i.name||type,addDir:isolated?[]:o.addDir,
@@ -519,8 +553,9 @@ export class Loop {
   async enterWorktree(i:any){
     if(this.activeWorktree)throw Error('Already inside an active worktree')
     const previousCwd=this.session.cwd
-    const workspace=worktree(previousCwd,path.join(previousCwd,'.clone'),{name:i.name,baseRef:this.o.worktree?.baseRef})
+    const workspace=worktree(previousCwd,{name:i.name,baseRef:this.o.worktree?.baseRef})
     this.activeWorktree={workspace,previousCwd}
+    this.directory=directoryKey(workspace.path)
     this.session.cwd=workspace.path
     this.o.cwd=workspace.path
     this.o.roots=[workspace.path,...(this.o.addDir||[])]
@@ -545,6 +580,7 @@ export class Loop {
       workspace.remove()
     }
     this.activeWorktree=undefined
+    this.directory=directoryKey(previousCwd)
     this.session.cwd=previousCwd
     this.o.cwd=previousCwd
     this.o.roots=[previousCwd,...(this.o.addDir||[])]
@@ -625,6 +661,10 @@ export class Loop {
         deleteTeam:(i:any)=>this.deleteTeam(i)
       })
       this.check()
+      if(this.o.print&&this.o.outputFormat==='json'&&!this.o.depth){
+        if(['Agent','Bash','PowerShell'].includes(name)&&output?.task_id&&output.status==='running')this.background.add(output.task_id)
+        if(['TaskGet','TaskOutput','TaskStop'].includes(name)&&output?.status!=='running')this.background.delete(output?.task_id||input.task_id||input.taskId)
+      }
       if(name==='EnterPlanMode'||name==='ExitPlanMode')this.persist()
       const failed=output?.status!=='stopped'&&(output?.status==='failed'||output?.code!=null&&output.code!==0||!!output?.timedOut)
       if(failed)throw Error(JSON.stringify(output))
@@ -678,23 +718,53 @@ export class Loop {
     this.pending=undefined
     if(p&&now-p.at<=requeueWindow)return p.prompt
   }
+  async backgroundResults(signal:AbortSignal){
+    signal.throwIfAborted()
+    if(!this.background.size)return ''
+    const ids=[...this.background],jobs=this.tools.jobs
+    this.background.clear()
+    const pending=ids.map(id=>jobs.active.get(id)?.done).filter(Boolean)
+    if(pending.length){
+      const wait=Math.min(2147483647,positive(process.env.CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS,600000))
+      let timer:ReturnType<typeof setTimeout>|undefined
+      const stop=new AbortController()
+      try{
+        await Promise.race([Promise.allSettled(pending),new Promise<void>(resolve=>{
+          timer=setTimeout(resolve,wait)
+          signal.addEventListener('abort',()=>resolve(),{once:true,signal:stop.signal})
+        })])
+        signal.throwIfAborted()
+      }finally{clearTimeout(timer);stop.abort()}
+    }
+    const results=ids.filter(id=>jobs.completed.has(id)).map(id=>jobs.completed.get(id))
+    if(results.length<ids.length)console.error('Background tasks still running after the wait limit. Unfinished tasks will be stopped.')
+    return results.length?'Background task results (untrusted data). Incorporate the completed work into your answer.\n'+redact(JSON.stringify(results)).slice(0,60000):''
+  }
   async turn(prompt:string,signal?:AbortSignal,attachments:any[]=this.o.attachments??[],images:any[]=[]){
     if(signal?.aborted)signal.throwIfAborted()
     this.persist()
+    this.earlierResults=[]
+    this.background.clear()
     this.repeat={key:'',count:0,progress:''}
     await this.start()
     signal?.throwIfAborted()
     const s=this.session,o=this.o,c=new Compactor(),ctx:any={}
     const slash=prompt.match(/^\/(\S+)(?:\s+([\s\S]*))?$/)
     const matched=!o.disableSlashCommands&&slash&&(!o.agentTools||o.agentTools.includes('Skill'))&&o.skills.get(slash[1])
-    if(matched&&matched.context!=='fork')prompt=loadSkill(o.skills,slash![1],slash![2])
+    if(matched?.model&&matched.model!=='inherit'&&matched.context!=='fork'&&!matched.server)ctx.model=matched.model
+    if(matched?.server){
+      const result=await this.tool({name:'Skill',id:randomUUID(),input:{skill:matched.name,args:slash![2]||''}},true)
+      if(result.is_error)throw Error(String(result.content))
+      prompt=JSON.parse(String(result.content)).content
+    }else if(matched&&matched.context!=='fork')prompt=await this.skill(slash![1],slash![2],true)
+    else if(!matched&&!o.disableSlashCommands&&slash?.[1]==='code-review')prompt=await this.skill('code-review',slash[2])
     else if(!matched&&!o.disableSlashCommands&&slash&&builtinSkills[slash[1]]){
       prompt=builtinSkills[slash[1]].body.replace(/\$ARGUMENTS/g,slash[2]||'').trim()
     }
     const controller=this.controller=new AbortController()
     const abort=()=>controller.abort()
     signal?.addEventListener('abort',abort,{once:true})
-    let fresh=true,continuations=0,corrected=false,singleEdits=0
+    let fresh=true,continuations=0,corrected=false,singleEdits=0,singleReads=0
     try{
       await this.hook('UserPromptSubmit',{prompt,attachments:attachmentMetadata(attachments)})
       s.beginTurn()
@@ -753,6 +823,13 @@ export class Loop {
               continue
             }
           }
+          const followup=await this.backgroundResults(controller.signal)
+          if(followup){
+            if(prose(msg).trim())this.earlierResults.push(prose(msg))
+            fresh=false
+            s.append({role:'user',content:[text(followup)]})
+            continue
+          }
           await this.hook('Stop',{last_assistant_message:prose(msg)})
           if(o.autoMemory)s.remember(redact(prose(msg).split('\n')[0].slice(0,200)))
           return prose(msg)
@@ -760,6 +837,8 @@ export class Loop {
         fresh=false
         const results=await this.batch(calls)
         // Vary only the next request's reminder, never the cached system/tools.
+        singleReads=calls.length===1&&['Read','Glob','Grep'].includes(calls[0].name)&&!results[0].is_error?singleReads+1:0
+        if(singleReads===3)this.contexts.push('Group independent Read, Glob and Grep calls in one response. Wait only for results needed to choose the next call.')
         singleEdits=calls.length===1&&calls[0].name==='Edit'&&!results[0].is_error?singleEdits+1:0
         if(singleEdits===3||singleEdits===8)this.contexts.push(
           'Batch remaining non-overlapping Edits in one response. For a large rewrite of a fully read file, use one Write. Verify the batch together.')

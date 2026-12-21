@@ -67,7 +67,7 @@ function repository(cwd:string){
 export function snapshot(session:Session,opts:any){
   const cwd=session.cwd,files=sources(cwd,opts.globalDir,opts.addDir||[],!!opts.bare)
   const slug=cwd.replace(/[^a-zA-Z0-9]/g,'-')
-  const memory=opts.autoMemory===false?[]:[path.join(session.root,'MEMORY.md'),
+  const memory=opts.autoMemory===false?[]:[path.join(session.root,'MEMORY.md'),path.join(cwd,'.clone','MEMORY.md'),
     ...globalDirs().map(dir=>path.join(dir,'projects',slug,'memory','MEMORY.md'))]
     .filter(f=>fs.lstatSync(f,{throwIfNoEntry:false})?.isFile()&&canonical(f)===f)
   const shell=process.platform==='win32'?'PowerShell':fs.existsSync('/bin/bash')?'bash':'sh'

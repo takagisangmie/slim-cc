@@ -2,6 +2,7 @@ import {execFileSync} from 'node:child_process'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import fs from 'node:fs'
+import {projectStateRoot} from '../core/session.ts'
 import {childEnv,canonical,inside,executable,save,line} from '../core/shared.ts'
 
 export const agents=['general-purpose','Explore','Plan','fork']
@@ -115,8 +116,7 @@ export class TaskGraph {
 }
 function copyProject(src:string,dest:string){
   fs.mkdirSync(dest,{recursive:true})
-  // The destination is beneath .clone in the original tree. Prune before
-  // descending and never follow junctions or symbolic links out of the tree.
+  // Skip private state and never follow links out of the tree.
   for(const entry of fs.readdirSync(src,{withFileTypes:true})){
     if(entry.isSymbolicLink()||['.git','.clone','.claude-clone'].includes(entry.name.toLowerCase()))continue
     const from=path.join(src,entry.name),to=path.join(dest,entry.name)
@@ -124,13 +124,14 @@ function copyProject(src:string,dest:string){
     else if(entry.isFile())fs.copyFileSync(from,to,fs.constants.COPYFILE_EXCL)
   }
 }
-export function worktree(cwd:string,dir:string,options:any={}){
+export function worktree(cwd:string,options:any={}){
   const id=options.name||'agent-'+randomUUID()
   if(!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,79}$/.test(id)||id.endsWith('.'))throw Error('Invalid worktree name')
   const baseRef=options.baseRef||'head'
   if(!['fresh','head'].includes(baseRef))throw Error('Invalid worktree.baseRef')
-  const dest=path.resolve(dir,'worktrees',id)
-  const root=path.resolve(cwd,'.clone')
+  // A kept worktree may contain user changes, so keep it outside the session purge target.
+  const root=projectStateRoot(cwd,undefined,'worktrees')
+  const dest=path.resolve(root,id)
   function verify(){
     if(!inside(root,dest)||canonical(dest)!==dest||path.basename(dest)!==id)throw Error('Invalid isolation destination')
   }

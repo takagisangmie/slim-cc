@@ -65,6 +65,11 @@ export function detectShells(env=process.env){
   }
   return shells
 }
+export function shellTimeout(input:any,env=process.env){
+  const limitsForShell=limits(env)
+  if(input.run_in_background)return Math.min(7200000,positive(input.timeout,1800000))
+  return Math.min(limitsForShell.max,positive(input.timeout,limitsForShell.timeout))
+}
 export class Jobs {
   shells:ReturnType<typeof detectShells>
   constructor(shells=detectShells()){this.shells=shells}
@@ -95,7 +100,7 @@ export class Jobs {
     const progress=()=>({task_id:id,status:'running',output:formatPreview(),truncated:spilled,...(spilled?{persistedOutputPath:file}:{})})
     const done=new Promise<any>((resolve,reject)=>{
       const stop=()=>killTree(child)
-      const timer=setTimeout(()=>{timedOut=true;stop()},Math.min(l.max,positive(input.timeout,l.timeout)))
+      const timer=setTimeout(()=>{timedOut=true;stop()},shellTimeout(input))
       signal?.addEventListener('abort',stop,{once:true})
       for(const stream of [child.stdout,child.stderr]){
         stream.setEncoding('utf8')

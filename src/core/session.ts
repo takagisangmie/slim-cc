@@ -1,22 +1,36 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 import {randomUUID} from 'node:crypto'
 import {changeSummary} from './diff.ts'
 import {canonical,inside,omitImage,line,read,save,sha,type Message} from './shared.ts'
 
-function rows(file:string){
-  return read(file).split('\n').filter(Boolean).map(s=>JSON.parse(s))
+function rows(data:string){
+  return data.split('\n').filter(Boolean).map(s=>JSON.parse(s))
 }
-export function sessions(cwd:string){
-  const root=path.join(canonical(cwd),'.clone'),index=path.join(root,'resume-head.jsonl')
+export function projectStateRoot(cwd:string,home=os.homedir(),scope:'projects'|'worktrees'='projects'){
+  const root=path.join(canonical(home),'.claude-clone',scope,sha(canonical(cwd)).slice(0,16))
+  if(canonical(root)!==root)throw Error('unsafe state path')
+  return root
+}
+function indexedSessions(root:string){
+  const index=path.join(root,'resume-head.jsonl')
   if(canonical(index)!==index)throw Error('unsafe session index')
   const latest=new Map<string,any>()
-  for(const {id,at,mode,model,parent,name} of rows(index)){
+  for(const {id,at,mode,model,parent,name} of rows(read(index))){
     if(!/^[a-f0-9-]{36}$/.test(id)||!Number.isFinite(at))continue
     latest.delete(id)
     latest.set(id,{id,at:new Date(at).toISOString(),mode:mode||'default',model,parent,...(name?{name}:{})})
   }
   return [...latest.values()].reverse().filter(r=>fs.existsSync(path.join(root,r.id,'history.jsonl')))
+}
+
+export function sessions(cwd:string){
+  const current=indexedSessions(projectStateRoot(cwd))
+  const legacy=path.join(canonical(cwd),'.clone')
+  if(!fs.existsSync(path.join(legacy,'resume-head.jsonl')))return current
+  const known=new Set(current.map(r=>r.id))
+  return current.concat(indexedSessions(legacy).filter(r=>!known.has(r.id)))
 }
 
 export class Session {
@@ -35,8 +49,7 @@ export class Session {
   readFileState=new Map<string,any>()
   constructor(opts:any={}){
     this.cwd=canonical(opts.cwd||process.cwd())
-    this.root=path.join(this.cwd,'.clone')
-    if(canonical(this.root)!==this.root)throw Error('unsafe state path')
+    this.root=projectStateRoot(this.cwd)
     this.persistent=!opts.noSessionPersistence
     this.child=!!opts.depth
     const rawResume=opts.resume
@@ -49,7 +62,10 @@ export class Session {
       const file=path.join(this.root,id,'history.jsonl')
       if(canonical(file)!==file)throw Error('unsafe history path')
       this.resumed=true
-      const history=rows(file)
+      // Read older projects in place. Only a persistent resume migrates the selected log.
+      const source=fs.existsSync(file)?file:path.join(this.cwd,'.clone',id,'history.jsonl')
+      if(canonical(source)!==source)throw Error('unsafe history path')
+      const data=read(source),history=rows(data)
       if(!history.length)throw Error('unknown session')
       for(const r of history){
         if(r.type==='state')this.state={mode:r.mode,model:r.model,parent:r.parent,...(r.name?{name:r.name}:{})}
@@ -65,6 +81,11 @@ export class Session {
           if(r.type==='clear')this.checkpoints=[]
         }
         if(r.tools)this.discoveredTools=new Set(r.tools)
+      }
+      if(source!==file&&this.persistent&&!opts.forkSession){
+        fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700})
+        fs.writeFileSync(file,data.trimEnd()+'\n',{flag:'wx',mode:0o600})
+        line(path.join(this.root,'resume-head.jsonl'),{id,at:Date.now(),...this.state})
       }
     }
     if(!id&&opts.sessionId&&!/^[a-f0-9-]{36}$/.test(opts.sessionId))throw Error('invalid session id')
@@ -121,7 +142,7 @@ export class Session {
   changes(roots:string[],count:number){
     const changes=new Map<string,any>()
     for(const point of this.checkpoints.slice(-count))for(const r of point.files){
-      if(canonical(r.file)!==r.file||!roots.some(root=>inside(root,r.file))||inside(this.root,r.file))
+      if(canonical(r.file)!==r.file||!roots.some(root=>inside(root,r.file))||inside(this.root,r.file)||inside(path.join(this.cwd,'.clone'),r.file))
         throw Error('unsafe rewind')
       const first=changes.get(r.file)??{file:r.file,bytes:r.bytes}
       first.after=r.grouped?r.after:undefined

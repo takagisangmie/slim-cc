@@ -10,9 +10,9 @@ import {discoverAgents,discoverSkills,skillList,extraDirectories} from './core/s
 import {managePlugin} from './core/plugins.ts'
 import {createProvider} from './providers/index.ts'
 import {Hooks} from './core/hooks.ts'
-import {settingsFor} from './core/config.ts'
+import {settingsFor,configWarning} from './core/config.ts'
 import {panel,pasteDecoder,terminalInput} from './core/input.ts'
-import {Session,sessions} from './core/session.ts'
+import {Session,sessions,projectStateRoot} from './core/session.ts'
 import {command,display,inlineFiles,approval} from './core/repl.ts'
 import {interrupts} from './core/terminal.ts'
 import {loadSchema} from './core/schema.ts'
@@ -24,8 +24,8 @@ import {streamImage} from './tools/files.ts'
 import {agents,worktree} from './tools/tasks.ts'
 import {intervalToCron} from './tools/cron.ts'
 
-const version='2.1.351-slim.10'
-const builtinSkillNames=new Set(['review','security-review','simplify','verify','batch','debug'])
+const version='2.1.353-slim.1'
+const builtinSkillNames=new Set(['review','code-review','security-review','simplify','verify','batch','debug'])
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai|responses --api-key KEY --base-url URL --model NAME',
@@ -45,7 +45,7 @@ const help=[
  '/help /status /doctor /context /usage /cost /stats /model /effort /fast /permissions /allowed-tools /autocompact /plan',
  '/login /config /theme /vim /debug /init /memory /diff /rewind [N] /clear /history /branches /resume /rename /fork /export /copy',
  '/add-dir /cd /mcp /hooks /agents /skills /plugin /reload-plugins /todos /tasks /loop /schedule /btw /compact /retry /exit /quit',
- '/review /security-review /simplify /verify /batch /<skill-name> [args] @file !command'
+ '/review /code-review [--stack] /security-review /simplify /verify /batch /<skill-name> [args] @file !command'
 ].join('\n')
 const print=(v:any)=>console.log(typeof v==='string'?redact(v):safeJSON(v))
 const local=path.resolve('.clone','mcp.json')
@@ -189,6 +189,7 @@ function parse(argv:string[]){
       inline=arg.slice(eq+1)
       arg=arg.slice(0,eq)
     }
+    if(arg==='--stack'&&words[0]==='/code-review'){words.push(arg);continue}
     if(arg==='-p'||arg==='--print'){opts.print=true;continue}
     if(arg==='-c'){opts.continue=true;continue}
     if(arg==='-r'){
@@ -290,6 +291,7 @@ function doctorInfo(o:any,cwd:string,loop?:Loop){
   return {
     version,node:process.version,platform:process.platform,cwd,
     ...status(active.auth),apiKeySource:active.auth?.source||'none',
+    warnings:active.warnings||[],sandboxEnabled:active.sandbox?.enabled===true,
     mode:active.mode,effort:active.effort||'auto',
     contextWindow:active.contextWindow,maxTokens:active.maxTokens,
     shells:{rg:checkBin('rg'),git:checkBin('git'),bash:checkBin('bash'),pwsh:checkBin('pwsh')},
@@ -303,7 +305,7 @@ function runPurge(args:string[]){
   const dryRun=args.includes('--dry-run'),yes=args.includes('--yes')
   const rest=args.filter(a=>!a.startsWith('-'))
   const targetCwd=canonical(rest[0]||process.cwd())
-  const dir=path.join(targetCwd,'.clone')
+  const dir=projectStateRoot(targetCwd)
   if(!fs.existsSync(dir))return print({target:dir,exists:false,removed:false})
   if(canonical(dir)!==dir)throw Error('Unsafe purge path '+dir)
   const files=fs.readdirSync(dir)
@@ -312,6 +314,8 @@ function runPurge(args:string[]){
   return print({target:dir,exists:true,entries:files.length,removed:true})
 }
 async function main(args:string[]){
+  const warning=configWarning()
+  if(warning)console.error('Warning: '+warning)
   if(args[0]==='sessions'&&args[1]==='list')return print(sessions(process.cwd()))
   if(args[0]==='mcp')return await mcp(args.slice(1))
   if(args[0]==='plugin'||args[0]==='plugins'){
@@ -328,7 +332,12 @@ async function main(args:string[]){
   if(prompt==='sessions list')return print(sessions(cwd))
   const extra=extraDirectories(cwd,o)
   if(!o.print&&prompt==='agents')return print([...new Set([...agents,...discoverAgents(cwd,o.agents,extra,o.pluginAgentRoots).keys()])])
-  if(!o.print&&prompt==='skills')return print(skillList(discoverSkills(cwd,extra,o.pluginSkillRoots,o.safeMode)))
+  if(!o.print&&prompt==='skills'){
+    if(!Object.keys(o.mcpServers||{}).length)return print(skillList(discoverSkills(cwd,extra,o.pluginSkillRoots,o.safeMode)))
+    const listing=new Loop(o)
+    try{await listing.tools.connect();return print(skillList(listing.o.skills))}
+    finally{await listing.close()}
+  }
   if(!o.print&&prompt.startsWith('auth ')){
     const cmd=prompt.slice(5)
     const notify=()=>new Hooks(o.hooks,{cwd,id:randomUUID()},o.effort||process.env.CLAUDE_EFFORT).fire('ConfigChange',
@@ -347,7 +356,7 @@ async function main(args:string[]){
   if(!o.print&&prompt==='doctor')return print(doctorInfo(o,cwd))
   const stream=o.outputFormat==='stream-json'
   if(stream)o.emit=print
-  const workspace=o.worktreeName===undefined?undefined:worktree(cwd,path.join(cwd,'.clone'),{name:o.worktreeName,baseRef:o.worktree?.baseRef})
+  const workspace=o.worktreeName===undefined?undefined:worktree(cwd,{name:o.worktreeName,baseRef:o.worktree?.baseRef})
   if(workspace){
     o.cwd=workspace.path
     o.addDir=extra
@@ -401,7 +410,8 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
       if(o.print||e.message==='max_tokens_truncated')process.exitCode=1
     }finally{busy=undefined;ui?.ready()}
     const structured=!is_error&&o.jsonSchema!==undefined?{structured_output:JSON.parse(result)}:{}
-    const record={...structured,type:'result',subtype:is_error?'error':'success',is_error,result,session_id:s.id,num_turns:loop.turns-before,
+    const earlier=o.print&&o.outputFormat==='json'&&loop.earlierResults.length?{earlier_results:loop.earlierResults}:{}
+    const record={...structured,...earlier,type:'result',subtype:is_error?'error':'success',is_error,result,session_id:s.id,num_turns:loop.turns-before,
       duration_ms:Date.now()-now,total_cost_usd:loop.billing.cost,usage:loop.billing}
     if(o.outputFormat==='text'){if('structured_output' in structured)console.log(safeJSON(structured.structured_output));else if(is_error||!ui?.rendered())print(result)}
     else print(record)
@@ -444,12 +454,14 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
       for(const done of pending.values())done(false)
       return await queue
     }
+    if(!o.print)await loop.tools.connect()
     const menu=panel(loop.o.skills)
     if(o.print){
       if(!prompt&&!process.stdin.isTTY){process.stdin.setEncoding('utf8');for await(const b of process.stdin)prompt+=b}
       if(!prompt.trim())throw Error('Missing prompt')
       const [cmd]=prompt.split(/\s+/)
       if(cmd==='/help')return print(menu.help)
+      if(!loop.o.skills.has(cmd.slice(1))&&/^\/[^\s:]+:/.test(prompt))await loop.tools.connect()
       if(cmd.startsWith('/')&&!loop.o.skills.has(cmd.slice(1))&&!builtinSkillNames.has(cmd.slice(1))){
         process.exitCode=1
         throw Error(menu.suggest(cmd))
@@ -466,8 +478,8 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
       if(terminal){console.log('\nPress Ctrl+C again to exit.');terminal.refresh()}
     })
     interrupt=keys.press
-    async function question(q:string,main=false){
-      if(terminal)return terminal.question(q,busy?.signal??closing.signal,main)
+    async function question(q:string,main=false,review=false){
+      if(terminal)return terminal.question(q,busy?.signal??closing.signal,main,review)
       // A terminal relay can pass paste markers even when stdin is a pipe.
       // readline has normalized CR/LF boundaries. Only commit an unframed EOL.
       let value='',ready=false
@@ -523,6 +535,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
             loop.hooks.session=next
             s=next
             o.sessionId=loop.o.sessionId=next.id
+            loop.o.sessionRoot=next.root
             loop.grants.clear()
             loop.pending=undefined
             loop.contexts=[]

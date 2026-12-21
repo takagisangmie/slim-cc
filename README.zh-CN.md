@@ -2,10 +2,10 @@
 
 [英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.351-slim.10`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.351`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.353-slim.1`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.353`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
 > 隶属 `slim-*` 洁净室精简编码代理家族
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.351-slim.10` · Node 24 单文件 · 零遥测 · Agent Teams · 插件 · Cron · LSP · 技能 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.353-slim.1` · Node 24 单文件 · 零遥测 · Agent Teams · 插件 · Cron · LSP · 技能 · 钩子 · 工作树）
 > - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.6` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
 > - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.5` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
@@ -22,7 +22,7 @@
   - **Linux / macOS**：`Bash` 工具直接使用 `/bin/bash`（回退 `/bin/sh`）并通过进程组 `-pid` 回收子进程。`PowerShell` 工具需宿主机安装 `pwsh`。
   - **Windows**：`PowerShell` 工具按 `pwsh` → 系统自带 Windows PowerShell 5.1（UTF-8）→ `cmd.exe` 自动回退。`Bash` 工具需兼容的 Git Bash。
   - 无 Git 时工作树隔离自动回退为过滤后的目录副本（`dircopy`）。
-- **代理引擎（对齐 `2.1.351`）**
+- **代理引擎（对齐 `2.1.353`）**
   - **代理技能**：从 `.claude/skills/*/SKILL.md`、`~/.claude/skills/*/SKILL.md` 与 `.claude/commands/*.md` 渐进式发现，支持 `Skill` 工具与 `/<skill>` 按需加载，自动展开 `${CLAUDE_SKILL_DIR}` 和 `$ARGUMENTS`。
   - **文件化自定义子代理**：支持 `.claude/agents/*.md`、`~/.claude/agents/*.md` 与 `--agents JSON`，支持 `tools`、`model`、`effort`、`isolation: "worktree"`、`background: true` 及独立 `autoCompactWindow`。
   - **Agent Teams 多代理协作**：支持 `TeamCreate`、`TeamDelete`、`ListAgents`、持久化后台队友（`Agent` 传入 `name` + `team_name`）、JSONL 收件箱通信（`SendMessage` 单发给队友/`team-lead` 或 `*` 广播）、`TeammateIdle` 钩子、`--teammate-mode` 及通过 `TaskStop` 停止队友。
@@ -47,15 +47,26 @@
 | `/cost`、`/mcp`、`/hooks`、`/agents`、`/skills` | 查看词元用量、缓存命中率和费用估算，或列出可用集成。实际计费以服务商为准。 |
 | `/review 改动` | 加载用户或项目中的 `.claude/commands/review.md`，用“改动”替换 `$ARGUMENTS`。 |
 
+### 2.1.353-slim.1 本地工作流
+
+- `/diff` 按仓库展示差异，检查当前目录、直属子仓库及 `--add-dir`、`/add-dir` 添加的目录。可查看已暂存和未暂存的补丁及未跟踪文件清单。没有 Git 时仍可查看会话检查点。
+- 在最上层分支运行 `/code-review --stack`。客户端沿第一父提交链查找本地分支，优先使用已有的默认分支引用作基线，按分支组织审查。Git 查询在本机完成，补丁交给已配置的模型，不会向拉取请求发布评论。
+- 在 `permissions.deny` 或 `permissions.ask` 中指定具名参数，例如 `mcp__github__create_pull_request(repo:acme*)`。模式匹配完整参数值，`*` 可跨越斜杠，`?` 匹配单个字符。拒绝规则优先。审批时按 **Ctrl+X，再按 D** 可拒绝当前操作并让模型继续。
+- 用 `skills` 或 `/skills` 查看已配置的 MCP 服务器通过技能扩展提供的技能，通过 `/docs:howto report.md` 或 `Skill` 工具调用。客户端按需获取正文，并依据服务器提供的文件清单校验入口文件。模型看不到仅供应用使用的工具。请只使用受信任服务器的技能。
+- 使用 `-p --output-format json` 时，尚未读取结果的后台命令或子代理可触发后续轮次。`result` 保留最后一次回复。如有先前的回复，`earlier_results` 按时间顺序列出这些字符串。默认等待后台任务 600,000 毫秒，可通过 `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` 调整。
+- `doctor` 和 `/doctor` 会报告沙箱生效状态、类 Unix 环境中的 Windows 路径及托管策略覆盖。无效的托管沙箱值会被忽略。没有系统策略文件时，可用 `CLAUDE_CODE_MANAGED_SETTINGS_PATH` 指定本地测试策略文件。`CLAUDE_CONFIG_DIR` 以字面量波浪号开头时会在启动时告警。目录已移动或被替换时，请先用 `/cd` 选定工作目录再启动子代理。
+
 ### 终端与会话操作
 
 - 用 `/help` 查看本地命令和按键，用 Tab 补全命令和项目内的 `@路径`。支持括号粘贴的终端会保留多行内容，按一次回车即可整段发送。管道仍逐行提交。↑ 和 ↓ 可回看最近 200 条输入并返回草稿。登录、配置、审批和识别出的敏感输入不会加入这份内存历史。
 - 未知斜杠命令会在本地提示，可用 `say /example` 明确发送文本。`/history` 预览近期输入。`/export notes.md` 或 `/export notes.json` 在项目内新建脱敏的可见对话记录，分享前请检查内容。
+- 会话历史、检查点与工具日志保存在 `~/.claude-clone/projects/<编号>/`。编号取规范化工作目录路径的 SHA-256 前 16 位十六进制字符。日常运行不会创建项目配置目录。恢复旧版 `.clone/` 会话时，会把对应日志复制到用户目录。`purge` 只清理指定项目的新会话数据，保留项目设置与已保留的工作树。
+- 压缩时沿用当前系统提示和工具定义，把摘要指令放在对话末尾。若模型在摘要中请求调用工具，客户端会忽略这些调用。
 - 运行 `slim-cc sessions list` 查找会话编号，用 `--continue` 或 `--resume ID` 恢复。附加 `--fork-session` 创建分支，也可在交互中用 `/fork` 和 `/branches` 创建、查看分支。恢复摘要在标准错误流显示模式、模型、覆盖项和重新读取文件的提示。显式模型与模式参数优先。计划模式保持只读，直至输入 `/permissions default` 或批准 `ExitPlanMode`。高权限模式和临时授权需要重新确认。
 - 审批时用 `y` 允许一次，在菜单提供时用 `s` 允许本会话完全相同的工具和参数，用 `e` 替换 JSON 参数并重新审批，或用 `n 理由` 拒绝并反馈。连续相同调用在第 3 和第 8 次收到提醒，超过 12 次无进展时停止。轮询结果发生变化会重新计数。
 - 用 `/mcp resources [服务器]`、`/mcp read 服务器 URI` 和 `/mcp prompts [服务器]` 浏览已配置的资源和提示模板。标准输入输出通道关闭后，挂起调用立即失败。下次调用时重新连接并刷新工具，不会自动重放中断的操作。
 
-Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选择 `content` 或 `count`，用 `type` 筛选文件类型，使用 `-n` 控制行号，使用 `multiline` 跨行匹配。命令默认超时 120 秒，上限 600 秒。预览默认 30,000 字符，上限 150,000 字符。使用 `TaskOutput` 获取后台输出，使用 `TaskStop` 停止任务。超长日志会返回完整文件路径。
+Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选择 `content` 或 `count`，用 `type` 筛选文件类型，使用 `-n` 控制行号，使用 `multiline` 跨行匹配。前台命令默认超时 120 秒，上限 600 秒。后台命令默认超时 30 分钟，上限 2 小时。预览默认 30,000 字符，上限 150,000 字符。使用 `TaskOutput` 获取后台输出，使用 `TaskStop` 停止任务。超长日志会返回完整文件路径。
 
 `PreToolUse`、`PostToolUse` 和 `PostToolUseFailure` 支持正则匹配工具名。退出码 2 会阻断并反馈标准错误。钩子可在 JSON 的 `hookSpecificOutput` 中返回 `permissionDecision`（`allow`、`ask`、`deny`）、`permissionDecisionReason`、`updatedInput` 和 `additionalContext`，修改后的参数仍须通过结构校验和权限检查。
 
@@ -66,7 +77,7 @@ Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选�
 - 使用 `--effort low|medium|high|max` 或 `CLAUDE_EFFORT` 指定推理强度，未设置时省略该字段。可运行 `slim-cc -p --effort high --json-schema result.json "总结测试结果"`，也可直接传入 JSON。首次校验失败会要求模型纠正一次，再次失败则以非零状态退出。JSON 输出含 `structured_output`。内置校验器支持对象、数组、基础类型、常用范围约束、正则、枚举、组合条件和本地引用，不支持的关键字会明确报错。
 - 交互终端为工具进度和差异着色，设置 `NO_COLOR` 即可关闭。管道与 JSON 输出自动禁用颜色。按 Ctrl+C 可中断当前请求或前台命令，空闲提示符下连按两次 Ctrl+C 或输入 `/exit` 退出。
 
-## 2.1.351-slim.10 的上下文、输出上限与提示词缓存
+## 2.1.353-slim.1 的上下文、输出上限与提示词缓存
 
 两种协议默认配置 **500,000 词元上下文窗口**（支持 `--context-window N` 或 `CLAUDE_CONTEXT_WINDOW` 覆盖）以及每轮最多输出 **131,072 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
 
@@ -173,5 +184,5 @@ node --test tests/standalone.test.ts
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.351-slim.10` 对应上游 `2.1.351`）。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.353-slim.1` 对应上游 `2.1.353`）。
 - **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

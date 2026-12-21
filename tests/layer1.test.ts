@@ -1,8 +1,10 @@
-import test from 'node:test'
+import {localCases} from './local-353.ts'
+import {sandboxDiagnostics} from '../src/core/config.ts'
+import test,{after} from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import {spawn} from 'node:child_process'
+import {spawn,execFileSync} from 'node:child_process'
 import {once} from 'node:events'
 import {createServer} from 'node:http'
 import http from 'node:http'
@@ -17,25 +19,27 @@ import {mock,message,use,say,error,frames} from './mock-llm.ts'
 import {Anthropic} from '../src/providers/anthropic.ts'
 import {Compactor,threshold,micro,reserve} from '../src/core/compaction.ts'
 import {Loop,requeueWindow,subagentLimit} from '../src/core/loop.ts'
-import {Session} from '../src/core/session.ts'
+import {Session,projectStateRoot,sessions} from '../src/core/session.ts'
 import {assemble,breakpoint,instructions} from '../src/core/prompt-assembler.ts'
 import {permission,modes} from '../src/core/permissions.ts'
 import {classify,analyzeShell,rules,redact,protectKey,streamBoundary} from '../src/core/guardrails.ts'
 import {MCP,mcpLimit} from '../src/core/mcp.ts'
 import {fileTool,search} from '../src/tools/files.ts'
-import {Jobs,limits,resolveShell,detectShells} from '../src/tools/shell.ts'
+import {Jobs,limits,shellTimeout,resolveShell,detectShells} from '../src/tools/shell.ts'
 import {OpenAICompat} from '../src/providers/openai.ts'
 import {OpenAIResponses} from '../src/providers/responses.ts'
 import {resolveAuth} from '../src/core/auth.ts'
 import {Hooks} from '../src/core/hooks.ts'
 import {TaskGraph,worktree} from '../src/tools/tasks.ts'
-import {modelIdleMs,save,childEnv,available,executable} from '../src/core/shared.ts'
+import {modelIdleMs,sha,save,childEnv,available,executable} from '../src/core/shared.ts'
 
 const win=process.platform==='win32'
 const root=path.resolve(import.meta.dirname,'..')
 const scratch=path.join(root,'.scratch')
 fs.mkdirSync(scratch,{recursive:true})
-process.env.HOME=process.env.USERPROFILE=path.join(scratch,'test-home')
+const testHome=fs.mkdtempSync(path.join(scratch,'test-home-'))
+process.env.HOME=process.env.USERPROFILE=testHome
+after(()=>fs.rmSync(testHome,{recursive:true,force:true,maxRetries:5}))
 for(const key of Object.keys(process.env))if(/^(ANTHROPIC_|OPENAI_|DEEPSEEK_|CLAUDE_(MAX_TOKENS|HTTP_TIMEOUT_MS|PROVIDER|EFFORT|SKILLS_DIR|CODE_MAX_CONCURRENT_SUBAGENTS|CODE_RESTORE_CONFIG_FROM_BACKUP)|BASH_|OTEL_LOG_|CLAUDE_AUTOCOMPACT|MAX_MCP_OUTPUT_TOKENS)/.test(key))delete process.env[key]
 function tmp(t:any){
   const cwd=fs.mkdtempSync(path.join(scratch,'unit-'))
@@ -131,6 +135,8 @@ test('ToolSearch changes pool, rebuilds system and survives compact and resume',
   assert.equal(Object.keys(l.diagnostics[0]).filter(k=>k.endsWith('_ms')).length,9)
   assert.ok(l.diagnostics[1].system_prompt_rebuild>=0)
   await l.compact()
+  assert.deepEqual(o.requests[2].body.tools,o.requests[1].body.tools)
+  assert.deepEqual(o.requests[2].body.system,o.requests[1].body.system)
   const s=new Session({cwd:l.session.cwd,continue:true})
   assert.ok(s.discoveredTools.has('TaskGet'))
   assert.match(s.messages[0].content[0].text,/No authority/)
@@ -703,22 +709,22 @@ test('explicit background delegate supports polling, TaskStop and terminal clean
   assert.equal(l.tools.jobs.active.size,0)
 })
 test('worktree head and fresh plans use verified refs and reject unsafe or occupied targets',t=>{
-  const cwd=tmp(t),dir=path.join(cwd,'.clone')
+  const cwd=tmp(t),dir=projectStateRoot(cwd,undefined,'worktrees')
   const calls:string[][]=[],ref='b'.repeat(40)
   function gitCommand(...args:string[]){
     calls.push(args)
     return args[1]==='--is-inside-work-tree'?'true':ref
   }
   for(const baseRef of ['head','fresh']){
-    const w=worktree(cwd,dir,{gitCommand,baseRef,name:'sample'})
+    const w=worktree(cwd,{gitCommand,baseRef,name:'sample'})
     assert.deepEqual(calls.at(-1),['worktree','add','--detach',w.path,baseRef==='fresh'?ref:'HEAD'])
     w.remove()
     assert.deepEqual(calls.at(-1),['worktree','remove','--force',w.path])
   }
   assert.equal(calls.filter(c=>c[0]==='fetch').length,1)
-  assert.throws(()=>worktree(cwd,dir,{gitCommand,name:'../escape'}),/Invalid/)
-  save(path.join(dir,'worktrees','busy','file'),'existing')
-  assert.throws(()=>worktree(cwd,dir,{gitCommand,name:'busy'}),/exists/)
+  assert.throws(()=>worktree(cwd,{gitCommand,name:'../escape'}),/Invalid/)
+  save(path.join(dir,'busy','file'),'existing')
+  assert.throws(()=>worktree(cwd,{gitCommand,name:'busy'}),/exists/)
 })
 test('session worktree isolates files and posts lifecycle events with effort on exit',async t=>{
   const cwd=tmp(t),o=await mock(t,ok),server=await mock(t,{json:{}},{json:{additionalContext:'service note'}},{json:{}})
@@ -728,7 +734,7 @@ test('session worktree isolates files and posts lifecycle events with effort on 
   assert.deepEqual(server.requests.map(r=>r.body.hook_event_name),['WorktreeCreate','UserPromptSubmit','WorktreeRemove'])
   assert.ok(server.requests.every(r=>r.body.effort==='medium'))
   const dest=server.requests[0].body.worktree_path
-  assert.equal(dest,path.join(cwd,'.clone','worktrees','example'))
+  assert.equal(dest,path.join(projectStateRoot(cwd,cwd,'worktrees'),'example'))
   assert.equal(fs.existsSync(dest),false)
   assert.match(JSON.stringify(o.requests[0].body.messages),/service note/)
 })
@@ -1450,7 +1456,9 @@ test('REPL commands inline files, run local shell, show changes and cost, compac
   assert.match(out,/"cache_read":45.*"cache_hit_rate":"75.00%".*"estimated_usd":/s)
   assert.match(out,/-before.*\+after.*Compacted.*"turns":1.*Conversation cleared.*"messages":0/s)
   assert.match(o.requests[0].body.messages[0].content[0].text,/Referenced file.*1\tbefore/s)
-  assert.match(JSON.stringify(o.requests[2].body.system),/retain cart details/)
+  assert.match(o.requests[2].body.messages.at(-1).content.at(-1).text,/retain cart details/)
+  assert.deepEqual(o.requests[2].body.system,o.requests[1].body.system)
+  assert.deepEqual(o.requests[2].body.tools,o.requests[1].body.tools)
   assert.equal(o.requests[3].body.messages.length,1)
   assert.equal(fs.readFileSync(note,'utf8'),'before')
   assert.ok(fs.existsSync(path.join(cwd,'CLAUDE.md')))
@@ -1586,7 +1594,7 @@ test('image Read tool results and @images reach Anthropic without leaking to std
   assert.deepEqual(b.messages.at(-1).content[0].content,[{type:'image',source:{type:'base64',media_type:'image/jpeg',data:jpeg}}])
   assert.equal(JSON.stringify(b).match(/"cache_control"/g)?.length,3)
   const id=JSON.parse(out.split('\n').at(-1)!).session_id
-  const history=fs.readFileSync(path.join(cwd,'.clone',id,'history.jsonl'),'utf8')
+  const history=fs.readFileSync(path.join(projectStateRoot(cwd,cwd),id,'history.jsonl'),'utf8')
   for(const raw of [png,jpeg])assert.ok(!out.includes(raw)&&!history.includes(raw))
 })
 test('OpenAI Chat serializes inline and tool images as user image_url after matched tool replies',async t=>{
@@ -2168,7 +2176,7 @@ test('v9 Agent Teams: TeamCreate, persistent teammate, TeammateIdle hook, SendMe
   assert.equal(stopped.status,'stopped')
   const deleted=JSON.parse((await l.tool(use('TeamDelete',{}))).content)
   assert.equal(deleted.deleted,true)
-  assert.equal(fs.existsSync(path.join(cwd,'.clone','teams','alpha')),false)
+  assert.equal(fs.existsSync(path.join(projectStateRoot(cwd),'teams','alpha')),false)
 })
 
 test('v9 CronCreate/List/Delete, durable scheduled_tasks.json, ScheduleWakeup & /loop /schedule',async t=>{
@@ -2351,7 +2359,7 @@ test('long sessions resume saved plan and model via REPL and discard prior tempo
   const cwd=tmp(t),o=await mock(t,message(use('Write',{file_path:'forbidden',content:'no'})),ok)
   const s=new Session({cwd})
   s.saveState('plan','saved-model')
-  const out=await cli(cwd,o,[],'/permissions acceptEdits\n/resume '+s.id+'\ntry\n/exit\n')
+  const out=await cli(cwd,{...o,env:{HOME:testHome,USERPROFILE:testHome}},[],'/permissions acceptEdits\n/resume '+s.id+'\ntry\n/exit\n')
   assert.match(out,/plan.*saved-model.*stale_read/s)
   assert.equal(o.requests[0].body.model,'saved-model')
   assert.match(o.requests[1].body.messages.at(-1).content[0].content,/read-only/)
@@ -2383,6 +2391,203 @@ test('model transport lost after an SSE tool block only executes the completed r
   assert.equal(fs.existsSync(path.join(l.session.cwd,'bad')),false)
   assert.equal(l.turns,2)
   assert.deepEqual(o.requests[0].body,o.requests[1].body)
+})
+
+test('persistent -p, continue, resume and rewind keep a real Git workspace clean and state project-local in home',async t=>{
+  const cwd=tmp(t),other=tmp(t),home=tmp(t)
+  const env={HOME:home,USERPROFILE:home,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:path.join(home,'empty')}
+  const git=(...args:string[])=>execFileSync('git',args,{cwd,env:{...childEnv(),...env},encoding:'utf8',windowsHide:true})
+  git('init','-q')
+  const clean=()=>{
+    assert.equal(git('status','--porcelain','--untracked-files=all'),'')
+    assert.deepEqual(fs.readdirSync(cwd),['.git'])
+  }
+  const o={...await mock(t,ok,ok,message(use('Write',{file_path:'undo.txt',content:'scratch'})),ok),env}
+  const id=JSON.parse(await cli(cwd,o,['-p','start','--output-format','json'])).session_id
+  clean()
+  const root=path.join(fs.realpathSync.native(home),'.claude-clone','projects',sha(fs.realpathSync.native(cwd)).slice(0,16))
+  assert.ok(fs.existsSync(path.join(root,id,'history.jsonl')))
+  assert.equal(JSON.parse(await cli(cwd,o,['--continue','-p','next','--output-format','json'])).session_id,id)
+  assert.equal(JSON.parse(await cli(cwd,o,['sessions','list']))[0].id,id)
+  assert.deepEqual(JSON.parse(await cli(other,o,['sessions','list'])),[])
+  clean()
+  await cli(cwd,o,['--resume',id,'--mode','acceptEdits','-p','write'])
+  assert.equal(fs.readFileSync(path.join(cwd,'undo.txt'),'utf8'),'scratch')
+  await cli(cwd,o,['--continue'],'/rewind 1\n/exit\n')
+  clean()
+  for(const dir of ['.clone','.claude'])save(path.join(cwd,dir,'settings.json'),'{}')
+  await cli(cwd,o,['purge','--yes'])
+  assert.equal(fs.existsSync(root),false)
+  for(const dir of ['.clone','.claude'])assert.deepEqual(fs.readdirSync(path.join(cwd,dir)),['settings.json'])
+})
+test('legacy history migrates on resume without modifying workspace settings or logs',t=>{
+  const cwd=tmp(t),old=path.join(cwd,'.clone'),s=new Session({cwd})
+  s.beginTurn()
+  s.append({role:'user',content:[say('remember')]})
+  fs.renameSync(s.root,old)
+  const file=path.join(old,s.id,'history.jsonl'),original=fs.readFileSync(file,'utf8')
+  const next=new Session({cwd,continue:true})
+  assert.equal(next.id,s.id)
+  next.append({role:'assistant',content:[say('ok')]})
+  assert.equal(fs.readFileSync(file,'utf8'),original)
+  assert.equal(sessions(cwd).length,1)
+  const resumed=new Session({cwd,resume:s.id})
+  assert.equal(resumed.messages.length,2)
+  resumed.rewind()
+  assert.equal(resumed.messages.length,0)
+})
+test('auto compaction preserves exact system and tools bytes across a tool result and discards stray calls',async t=>{
+  const cwd=tmp(t)
+  save(path.join(cwd,'notes'),'x'.repeat(5000))
+  const stray=use('Write',{file_path:'forbidden',content:'never'})
+  const o=await mock(t,message(use('Read',{file_path:'notes'})),message(say('handoff ready'),stray),message(say('{"ok":true}')))
+  const l=loop(t,{...o,cwd,moveContext:true,mode:'acceptEdits',jsonSchema:{type:'object'},autoCompactWindow:500})
+  assert.equal(await l.turn('inspect notes'),'{"ok":true}')
+  const bodies=o.requests.map(r=>r.body)
+  assert.equal(bodies.length,3)
+  assert.ok(bodies[0].tools.length>0)
+  for(const key of ['system','tools']){
+    const hashes=bodies.map(b=>sha(JSON.stringify(b[key])))
+    assert.equal(new Set(hashes).size,1,key+' prefix changed')
+  }
+  assert.equal(bodies[1].max_tokens,4096)
+  assert.deepEqual(bodies[1].messages[0].content[0],bodies[0].messages[0].content[0])
+  const tail=bodies[1].messages.at(-1)
+  assert.equal(tail.role,'user')
+  assert.equal(tail.content[0].type,'tool_result')
+  assert.match(tail.content.at(-1).text,/Do not call tools/)
+  assert.match(JSON.stringify(bodies[2].messages),/handoff ready/)
+  assert.doesNotMatch(JSON.stringify(bodies[2].messages),/forbidden|Do not call tools/)
+  assert.equal(fs.existsSync(path.join(cwd,'forbidden')),false)
+})
+test('tool-only summary leaves original history and pending reminders intact for the next normal request',async t=>{
+  const o=await mock(t,ok,message(use('Write',{file_path:'ignored',content:'x'})),ok)
+  const l=loop(t,{...o,mode:'acceptEdits'})
+  await l.turn('initial')
+  const before=structuredClone(l.session.messages)
+  l.contexts.push('queued reminder')
+  await l.compact(new Compactor(),{},false)
+  assert.deepEqual(l.session.messages,before)
+  assert.equal(await l.turn('continue'),'done')
+  assert.doesNotMatch(JSON.stringify(o.requests[1].body.messages),/queued reminder/)
+  assert.match(JSON.stringify(o.requests[2].body.messages),/queued reminder/)
+  assert.equal(fs.existsSync(path.join(l.session.cwd,'ignored')),false)
+})
+test('consecutive single inspections get a transient nudge and independent reads run in one ordered batch',async t=>{
+  const cwd=tmp(t)
+  for(const name of ['a','b','c'])save(path.join(cwd,name),name)
+  const read=(file_path:string)=>use('Read',{file_path})
+  const o=await mock(t,message(read('a')),message(read('b')),message(read('c')),message(read('b'),read('a')),ok)
+  const l=loop(t,{cwd,...o})
+  let active=0,peak=0
+  const tool=l.tool.bind(l)
+  l.tool=async b=>{
+    peak=Math.max(peak,++active)
+    try{return await tool(b)}finally{active--}
+  }
+  await l.turn('inspect')
+  assert.equal(peak,2)
+  const bodies=o.requests.map(r=>r.body)
+  assert.match(bodies[3].messages.at(-1).content.at(-1).text,/Group independent Read/)
+  assert.doesNotMatch(JSON.stringify(bodies[4]),/Group independent Read/)
+  assert.deepEqual(bodies[4].messages.at(-1).content.map((r:any)=>path.basename(JSON.parse(r.content).file)),['b','a'])
+  assert.deepEqual(bodies[4].system,bodies[0].system)
+  assert.deepEqual(bodies[4].tools,bodies[0].tools)
+})
+test('out-of-project state permits only Read of this session’s tool logs, still subject to deny rules',t=>{
+  const l=loop(t,{mode:'bypassPermissions'}),s=l.session
+  const log=path.join(s.dir,'tool-results',s.id+'.txt')
+  save(log,'ok')
+  const access=(name:string,file_path:string,overrides={})=>permission(name,{file_path},{...l.o,...overrides}).action
+  assert.equal(access('Read',log),'allow')
+  assert.equal(access('Read',log,{permissions:{deny:['Read']}}),'deny')
+  assert.equal(access('Write',log),'deny')
+  assert.equal(access('Read',log,{sessionId:new Session({cwd:s.cwd}).id}),'deny')
+  assert.equal(access('Read',path.join(s.dir,'history.jsonl'),{roots:[s.cwd,testHome]}),'deny')
+  assert.equal(access('Read',path.join(s.cwd,'.clone','history.jsonl')),'deny')
+})
+localCases(()=>[process.execPath,path.join(root,'src/cli.ts')])
+test('353 MCP named deny and ask match globs across slashes and never grant parameter-level allows',t=>{
+  const cwd=tmp(t),name='mcp__git__hub__create',input={repo:'acme/widgets',team:'t3',draft:false}
+  const rule=(p:string)=>name+'('+p+')'
+  const check=(permissions:any,i:any=input,mode='bypassPermissions')=>permission(name,i,{cwd,mode,permissions}).action
+  assert.equal(check({deny:[rule('repo:acme*')],ask:[rule('team:t?')]}),'deny')
+  assert.equal(check({ask:[rule('team:t?')]}),'ask')
+  assert.equal(check({deny:[rule('repo:acme*')]},{other:'acme/widgets'}),'allow')
+  assert.equal(check({deny:[rule('repo:acme*')]},{repo:'unrelated'}),'allow')
+  assert.equal(check({deny:[rule('draft:false')]}),'deny')
+  assert.equal(check({deny:['mcp__git__hub']}),'deny')
+  assert.equal(check({allow:[rule('repo:*')]},input,'default'),'ask')
+  assert.equal(check({deny:[rule('repo:*')]},Object.create({repo:'not-owned'})),'allow')
+})
+test('353 sandbox validation handles both POSIX platforms, ignores invalid policy and respects managed enablement',()=>{
+  for(const platform of ['darwin','linux'] as const){
+    const user={enabled:true,filesystem:{denyRead:['Z:\\secret','/etc']}}
+    assert.match(sandboxDiagnostics(user,undefined,platform).warnings.join(' '),/Windows-style/)
+    assert.equal(sandboxDiagnostics(user,false,platform).sandbox.enabled,true)
+    assert.equal(sandboxDiagnostics({enabled:false},{enabled:true},platform).sandbox.enabled,true)
+    assert.equal(sandboxDiagnostics(undefined,false,platform).sandbox,undefined)
+    assert.equal(sandboxDiagnostics({enabled:false},{enabled:'true'},platform).sandbox.enabled,false)
+    assert.deepEqual(sandboxDiagnostics({filesystem:{allowWrite:['/var/tmp']}},undefined,platform).warnings,[])
+  }
+  assert.deepEqual(sandboxDiagnostics({filesystem:{allowWrite:['C:\\ok']}},undefined,'win32').warnings,[])
+  assert.equal(shellTimeout({run_in_background:true}),1800000)
+  assert.equal(shellTimeout({run_in_background:true,timeout:9000000}),7200000)
+  assert.equal(shellTimeout({run_in_background:true,timeout:1234}),1234)
+})
+test('353 Ctrl+X then D commits a denial without Enter only in a permission prompt',async t=>{
+  const input:any=new PassThrough(),output=new PassThrough()
+  input.setRawMode=(raw:boolean)=>input.isRaw=raw
+  const term=terminalInput(tmp(t),[],()=>{},input,output)
+  t.after(term.close)
+  const answer=term.question('Allow?',AbortSignal.timeout(3000),false,true)
+  input.write('y\x18')
+  input.write('d')
+  assert.match(await answer,/^n User declined.*Continue/)
+  const next=term.question('>',AbortSignal.timeout(3000),true)
+  input.write('draft\r')
+  assert.equal(await next,'draft')
+})
+test('353 stale subagent cwd identity is checked after hooks even when an empty replacement exists',async t=>{
+  const root=tmp(t),cwd=path.join(root,'project')
+  fs.mkdirSync(cwd)
+  const l=loop(t,{cwd,mode:'bypassPermissions',hooks:{SubagentStart:[()=>{
+    fs.renameSync(cwd,cwd+'-old')
+    fs.mkdirSync(cwd)
+  }]}})
+  const r=await l.tool(use('Agent',{prompt:'inspect',isolation:'worktree'}))
+  assert.equal(r.is_error,true)
+  assert.match(r.content,/directory replaced.*\/cd/)
+  assert.deepEqual(fs.readdirSync(cwd),[])
+  assert.equal(l.turns,0)
+})
+test('353 app visibility remains separate, skills reject tampered content, and no hidden tool can be called',async t=>{
+  const uri='skill://inspect/SKILL.md',schema={type:'object'}
+  const service=await mock(t,{json:{id:1,result:{capabilities:{tools:{},skills:{}}}}},{json:{}},
+    {json:{id:3,result:{tools:[{name:'ui',inputSchema:schema,_meta:{ui:{visibility:['app']}}},
+      {name:'normal',inputSchema:schema,_meta:{ui:{visibility:['model']},'anthropic/alwaysLoad':false}},
+      {name:'both',inputSchema:schema}]}}},
+    {json:{id:4,result:{skills:[{name:'inspect',uri,resources:[{uri,digest:'sha256:'+sha('original'),size:8}]}]}}},
+    {json:{id:5,result:{contents:[{uri,text:'tampered'}]}}})
+  const c=new MCP({url:service.baseURL,subscribe:false,alwaysLoad:true})
+  t.after(()=>c.close())
+  const tools=await c.list('constructor')
+  assert.deepEqual(tools.map(x=>[x.name,x.isDeferred]),[['mcp__constructor__normal',true],['mcp__constructor__both',false]])
+  assert.deepEqual((await c.list('constructor',{asApp:true})).map(x=>x.name),['mcp__constructor__ui','mcp__constructor__both'])
+  await assert.rejects(c.call('ui',{}),/unavailable/)
+  await assert.rejects(c.skill('constructor:inspect'),/integrity mismatch/)
+  assert.equal(service.requests.length,5)
+})
+test('353 TaskOutput consumed in the same turn prevents duplicate background delivery',async t=>{
+  const l=loop(t,{mode:'bypassPermissions',print:true,outputFormat:'json'})
+  l.tools.discover({query:'select:TaskOutput'})
+  const shell=win?'PowerShell':'Bash'
+  const handle=await l.tool(use(shell,{command:'echo background',run_in_background:true}))
+  const {task_id}=JSON.parse(handle.content)
+  assert.ok(l.background.has(task_id))
+  const output=await l.tool(use('TaskOutput',{task_id}))
+  assert.match(output.content,/background/)
+  assert.equal(await l.backgroundResults(new AbortController().signal),'')
 })
 
 

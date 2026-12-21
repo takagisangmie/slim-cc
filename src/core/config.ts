@@ -17,6 +17,26 @@ function mergeLists(a:any={},b:any={}){
   for(const k of Object.keys(b))if(Array.isArray(a[k])&&Array.isArray(b[k]))result[k]=[...a[k],...b[k]]
   return result
 }
+export function configWarning(){
+  return process.env.CLAUDE_CONFIG_DIR?.startsWith('~')?'CLAUDE_CONFIG_DIR starts with a literal ~. Use an absolute path because ~ is not expanded.':''
+}
+function managedFile(){
+  if(process.platform==='win32')return path.join(process.env.ProgramFiles||'C:\\Program Files','ClaudeCode','managed-settings.json')
+  return process.platform==='darwin'?'/Library/Application Support/ClaudeCode/managed-settings.json':'/etc/claude-code/managed-settings.json'
+}
+export function sandboxDiagnostics(user:any,managed:any,platform=process.platform){
+  const warnings:string[]=[]
+  const valid=(v:any)=>v&&typeof v==='object'&&!Array.isArray(v)&&(v.enabled===undefined||typeof v.enabled==='boolean')
+  const base=valid(user)?user:undefined
+  const policy=valid(managed)?managed:undefined
+  if(managed!==undefined&&!policy)warnings.push('Invalid managed sandbox value ignored. Expected an object with a boolean enabled field.')
+  if(policy?.enabled===false&&base?.enabled===true)warnings.push('Managed sandbox.enabled=false overrides the user sandbox configuration.')
+  const sandbox=policy?{...base,...policy}:base
+  const windowsPath=(v:any):boolean=>typeof v==='string'?/^(?:[a-z]:[\\/]|\\\\)/i.test(v):
+    !!v&&typeof v==='object'&&Object.values(v).some(windowsPath)
+  if(platform!=='win32'&&windowsPath(sandbox))warnings.push('Windows-style sandbox paths are configured on POSIX. Use absolute POSIX paths.')
+  return {sandbox,warnings}
+}
 export function settingsFor(cwd:string,explicit:any={}){
   cwd=canonical(cwd)
   const safeMode=!!(explicit.safeMode||process.env.CLAUDE_CODE_SAFE_MODE==='1')
@@ -62,6 +82,13 @@ export function settingsFor(cwd:string,explicit:any={}){
   if(permissions.defaultMode)settings.mode=permissions.defaultMode
   if(!Object.keys(permissions).length)permissions=explicit.permissions
   const merged={...settings,...explicit,safeMode,restricted,hooks:Object.keys(hooks).length?mergeLists(hooks,explicit.hooks):explicit.hooks,mcpServers,lspServers,plugins:pluginData.plugins,pluginSkillRoots:pluginData.skillRoots,pluginAgentRoots:pluginData.agentRoots,settingsLoaded:true}
+  const system=managedFile()
+  const file=fs.existsSync(system)?system:process.env.CLAUDE_CODE_MANAGED_SETTINGS_PATH
+  const managed=file?config(path.resolve(file)):{}
+  const diagnostics=sandboxDiagnostics(merged.sandbox,managed.sandbox)
+  merged.sandbox=diagnostics.sandbox
+  merged.warnings=[configWarning(),...diagnostics.warnings].filter(Boolean)
+  if(managed.disableDirectMcpSkills===true)merged.disableDirectMcpSkills=true
   if(permissions)merged.permissions=permissions
   if((explicit.bare||safeMode)&&merged.autoMemory===undefined)merged.autoMemory=false
   if(restricted&&merged.mode==='bypassPermissions')merged.mode='default'

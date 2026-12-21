@@ -30,6 +30,7 @@ const commands={
   loop:'[interval] <prompt> Schedule recurring prompt or immediate loop turn',
   schedule:'[list|delete <id>] Inspect or cancel scheduled cron tasks',
   btw:'<question> Ask an ephemeral side question without mutating history',
+  'code-review':'[--stack] Review local changes or group a stack by branch',
   review:'[target] Built-in skill: thorough code review',
   'security-review':'[target] Built-in skill: security audit',
   simplify:'[target] Built-in skill: simplify and clean up changes',
@@ -43,7 +44,7 @@ export function panel(skills:Map<string,any>){
   const help=[...Object.entries(commands).map(([key,v])=>'/'+key+'  '+v),
     ...[...skills.keys()].filter(k=>!Object.hasOwn(commands,k)).map(k=>'/'+k+' [args]  Custom skill'),
     '↑/↓ history and draft • Tab completes /commands and @files • Enter sends pasted text',
-    'Ctrl+C interrupts, twice when idle exits • !command runs locally • say /text sends literal text'].join('\n')
+    'Ctrl+X then D denies a pending tool and continues • Ctrl+C interrupts, twice when idle exits • !command runs locally • say /text sends literal text'].join('\n')
   function suggest(cmd:string){
     function distance(name:string){
       const row=Array.from({length:name.length+1},(_,i)=>i)
@@ -111,6 +112,7 @@ export function pasteDecoder(keys:(s:string)=>void,insert:(s:string)=>void){
 export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input:any=process.stdin,output:any=process.stdout){
   const raw=new PassThrough(),dummy=new PassThrough()
   const rl=createInterface({input:dummy,output,terminal:true,historySize:200})
+  let approval=false,chord=false
   let entered:string|undefined
   const history:string[]=[]
   let index=-1,draft='',closed=false,remember=false
@@ -134,6 +136,12 @@ export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input
   emitKeypressEvents(raw)
   raw.on('keypress',(str,key)=>{
     if(!key||closed)return
+    if(approval&&pending){
+      if(key.ctrl&&key.name==='x'){chord=true;return}
+      const deny=chord&&key.name==='d'&&!key.ctrl&&!key.meta
+      chord=false
+      if(deny){rl.line='';rl.cursor=0;output.write('Denied\n');pending('n User declined. Continue without this action.');return}
+    }
     if(key.name==='return'||key.name==='enter'){
       // Node's history manager can reverse embedded lines. Capture the draft
       // before submission and let readline commit only an empty placeholder.
@@ -176,15 +184,16 @@ export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input
   input.setRawMode(true)
   output.write('\x1b[?2004h')
   input.setEncoding('utf8').on('data',feed).once('end',close)
-  function question(label:string,signal:AbortSignal,main=false){
+  function question(label:string,signal:AbortSignal,main=false,review=false){
     if(pending)throw Error('Another prompt is active')
+    approval=review;chord=false
     remember=main
     return new Promise<string>((resolve,reject)=>{
       const abort=()=>{replace('');pending?.()}
       pending=value=>{
         signal.removeEventListener('abort',abort)
         pending=undefined
-        remember=false
+        approval=false;chord=false;remember=false
         if(value===undefined)return reject(signal.reason??Error('End of input'))
         if(main&&value.trim()&&redact(value)===value&&!/(?:^\s*\/(?:login|config)\b|api[_-]?key|authorization|bearer\s|sk-)/im.test(value)&&value!==history[0]){
           history.unshift(value)
@@ -195,7 +204,7 @@ export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input
       if(queued.length)return pending(queued.shift())
       if(closed||signal.aborted)return pending()
       signal.addEventListener('abort',abort,{once:true})
-      rl.setPrompt(label);rl.prompt(true)
+      rl.setPrompt(review?label+'[Ctrl+X D] deny and continue ':label);rl.prompt(true)
     })
   }
   return {question,close,refresh:()=>rl.prompt(true)}

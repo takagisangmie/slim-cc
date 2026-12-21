@@ -18,6 +18,26 @@ export function bashPolicyCommand(command:string){
   const head=header[2].trim()||header[6]?lines[0]:header[1]
   return head+(tail.trim()?'\n'+tail:'')
 }
+// MCP arguments are values, not filesystem paths. '*' also spans repo slashes.
+function parameterMatches(input:any,pattern:string){
+  const colon=pattern.indexOf(':')
+  if(colon<1)return false
+  const key=pattern.slice(0,colon).trim(),glob=pattern.slice(colon+1)
+  if(!Object.hasOwn(input,key))return false
+  const values=Array.isArray(input[key])?input[key]:[input[key]]
+  return values.some((v:any)=>{
+    if(v==null||typeof v==='object')return false
+    const value=String(v)
+    let i=0,j=0,star=-1,start=0
+    while(i<value.length){
+      if(glob[j]==='*'){star=j++;start=i}
+      else if(glob[j]==='?'||glob[j]===value[i]){i++;j++}
+      else if(star>=0){j=star+1;i=++start}
+      else return false
+    }
+    return /^\**$/.test(glob.slice(j))
+  })
+}
 export function permission(name:string,input:any,o:any){
   const p=o.permissions||o,mode=o.mode||'default',shell=['Bash','PowerShell'].includes(name)
   const write=['Write','Edit','NotebookEdit'].includes(name),file=write||['Read','Glob','Grep'].includes(name)
@@ -31,10 +51,13 @@ export function permission(name:string,input:any,o:any){
   if(guard.hard)return deny(guard.category)
   const arg=file?target(o.cwd,input):policyArg
   if(file){
-    if(!(o.roots||[o.cwd]).some((r:string)=>inside(r,arg)))return deny('outside working directories')
+    // The only out-of-workspace exception is a log produced by this session.
+    const log=name==='Read'&&o.sessionRoot&&o.sessionId&&/^[a-f0-9-]{36}\.txt$/.test(path.basename(arg))&&
+      path.dirname(arg)===path.join(o.sessionRoot,o.sessionId,'tool-results')
+    if(!log&&!(o.roots||[o.cwd]).some((r:string)=>inside(r,arg)))return deny('outside working directories')
     if(/(?:^|[\\/])(?:\.claude-clone|\.clone)[\\/]auth\.json(?:\.bak)?$/i.test(arg))return deny('private authentication state')
     if(write&&/(?:^|[\\/])(?:\.mcp\.json|\.claude[\\/]settings(?:\.local)?\.json)$/i.test(arg))return deny('policy self-modification')
-    if(inside(path.join(o.cwd,'.clone'),arg)&&!(name==='Read'&&inside(path.join(o.cwd,'.clone',o.sessionId||'','tool-results'),arg)))return deny('private session state')
+    if(inside(path.join(o.cwd,'.clone'),arg)||!log&&o.sessionRoot&&inside(path.dirname(o.sessionRoot),arg))return deny('private session state')
   }
   if(shell&&/(?:\.clone|\.claude-clone)[\\/]auth\.json/i.test(arg))return deny('private authentication state')
   if((write||shell)&&(p.blockWritesOutsideWorkingDirectories||o.blockWritesOutsideWorkingDirectories)&&
@@ -59,9 +82,16 @@ export function permission(name:string,input:any,o:any){
       if((p.allowManagedPermissionRulesOnly||o.allowManagedPermissionRulesOnly)&&!['managed','policySettings'].includes(r.source))return false
       const rule=typeof r==='string'?r:r.rule||r.toolName
       const [,tool,pattern]=rule?.match(/^([^()]+)(?:\((.*)\))?$/)||[]
-      if(tool!==name&&tool!=='*')return false
+      const serverRule=!allow&&tool?.startsWith('mcp__')&&name.startsWith(tool.replace(/__\*$/,'')+'__')&&
+        (!o.mcpServers||Object.hasOwn(o.mcpServers,tool.slice(5).replace(/__\*$/,'')))
+      if(tool!==name&&tool!=='*'&&!serverRule)return false
       const glob=pattern||r.ruleContent
       if(!glob)return true
+      if(name.startsWith('mcp__'))return !allow&&parameterMatches(input,glob)
+      if(name==='Skill'){
+        const id=String(input.skill||'')
+        return path.matchesGlob(id,glob)||id.includes(':')&&path.matchesGlob('mcp__'+id.replace(':','__'),glob)
+      }
       const candidates=!allow&&name==='Bash'&&arg.includes('\n')?[arg,...arg.split('\n').map(line=>line.trim())]:[arg]
       if(!allow&&arg!==raw&&name==='Bash')candidates.push(raw.slice(0,raw.indexOf('\n')).trim())
       return candidates.some(value=>glob.endsWith(':*')||(shell&&glob.endsWith(' *'))?
@@ -77,6 +107,7 @@ export function permission(name:string,input:any,o:any){
   if(name==='ExitPlanMode')return ask('approve plan')
   if(o.restricted&&mode==='bypassPermissions')return deny('restricted mode refuses bypassPermissions')
   if(o.restricted&&write&&/(?:^|[\\/])(?:\.git[\\/]|package\.json|tsconfig\.json|\.claude[\\/]|\.mcp\.json|\.lsp\.json)$/i.test(arg))return ask('restricted mode requires approval for config/git files')
+  if(name==='Skill'&&o.skills?.get(input.skill)?.server&&mode!=='bypassPermissions')return ask('permission required')
   if(mode==='bypassPermissions'||readOnly.has(name)||/^(?:Task|TodoWrite|EnterPlanMode|EnterWorktree|ExitWorktree|AskUserQuestion|SendMessage|TeamCreate|TeamDelete|Cron|ScheduleWakeup)/.test(name))return decision('allow',mode)
   if(write&&['acceptEdits','auto'].includes(mode))return decision('allow',mode)
   if(mode==='auto'&&shell&&analyzeShell(arg).readOnly)return decision('allow','static read')

@@ -56,13 +56,24 @@ export class Tools {
     if(opts.builtInTools)this.all=this.all.filter(t=>opts.builtInTools.includes(t.name))
     if(opts.agentTools)this.all=this.all.filter(t=>opts.agentTools.includes(t.name))
   }
+  syncSkills(){
+    if(!this.o.skills||this.o.disableSlashCommands)return
+    for(const [name,skill] of this.o.skills)if(skill.server)this.o.skills.delete(name)
+    for(const client of this.clients.values())for(const [name,skill] of client.skills){
+      if(!this.o.skills.has(name))this.o.skills.set(name,skill)
+    }
+  }
   async client(name:string){
     if(!Object.hasOwn(this.o.mcpServers||{},name))throw Error('Unknown MCP server '+name)
     let client=this.clients.get(name)
     if(!client){
-      client=new MCP(this.o.mcpServers[name],this.s.cwd,this.onMCP)
+      const server=this.o.mcpServers[name]
+      client=new MCP({...server,disableDirectMcpSkills:server.disableDirectMcpSkills||this.o.disableDirectMcpSkills||this.o.disableSlashCommands},this.s.cwd,this.onMCP)
+      let previous:Schema[]=[]
       client.onTools=tools=>{
-        this.all=this.all.filter(t=>!t.name.startsWith('mcp__'+name+'__'))
+        this.syncSkills()
+        this.all=this.all.filter(t=>!previous.includes(t))
+        previous=tools
         this.all.push(...tools.filter(t=>!this.o.agentTools||this.o.agentTools.includes(t.name)))
       }
       this.clients.set(name,client)
@@ -72,7 +83,7 @@ export class Tools {
   }
   async connect(){
     for(const name of Object.keys(this.o.mcpServers||{})){
-      if(this.o.agentTools&&!this.o.agentTools.some((tool:string)=>tool.startsWith('mcp__'+name+'__')))continue
+      if(this.o.agentTools&&!this.o.agentTools.includes('Skill')&&!this.o.agentTools.some((tool:string)=>tool.startsWith('mcp__'+name+'__')))continue
       try{await this.client(name)}
       catch(e:any){this.clients.get(name)?.warn(e.message)}
     }
@@ -150,8 +161,9 @@ export class Tools {
       case 'ReadMcpResourceTool':return (await this.client(i.server)).read(i.uri)
     }
     if(name.startsWith('mcp__')){
-      const [,server,...rest]=name.split('__')
-      return this.clients.get(server)!.call(rest.join('__'),i,validate)
+      const client=[...this.clients.values()].find(c=>c.tools.some(t=>t.name===name))
+      if(!client)throw Error('Unknown MCP tool')
+      return client.call(name.slice(('mcp__'+client.server+'__').length),i,validate)
     }
     return this.graph.run(name,i)
   }
