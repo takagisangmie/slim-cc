@@ -1,10 +1,10 @@
-Read|Read numbered text (offset starts at 1) or PNG/JPEG/GIF/WebP up to 5 MiB.|file_path! offset:n limit:n pages allow_large:b
-Edit|Replace an exact string in a file already fully read.|file_path! old_string! new_string! replace_all:b
-Write|Create a file or replace a fully read file.|file_path! content!
+Read|Read numbered text (1-based) or PNG/JPEG/GIF/WebP ≤5 MiB.|file_path! offset:n limit:n pages allow_large:b
+Edit|Exact replace after full Read. Batch disjoint edits.|file_path! old_string! new_string! replace_all:b
+Write|Create or rewrite a fully read file in one call.|file_path! content!
 NotebookEdit|Replace, insert or delete a cell in a Jupyter notebook (.ipynb).|notebook_path! cell_id new_source! cell_type edit_mode
 Glob|Find paths matching a glob relative to path. Use ** for nested directories.|pattern! path offset:n head_limit:n
 Grep|Regex search. output_mode defaults to files_with_matches. Choose content for lines or count for totals. Filter by type such as ts, py or go.|pattern! path glob output_mode type multiline:b -n:b context:n -i:b ignore_case:b -o:b -A:n -B:n -C:n offset:n head_limit:n
-Bash|Execute a Bash command (POSIX/Git Bash; prefer PowerShell on Windows). Timeouts use milliseconds.|command! timeout:n description run_in_background:b dangerouslyDisableSandbox:b
+Bash|Run Bash (POSIX/Git Bash; prefer PowerShell on Windows). Timeout in ms.|command! timeout:n description run_in_background:b dangerouslyDisableSandbox:b
 PowerShell|Run a PowerShell command without a profile.|command! timeout:n description run_in_background:b dangerouslyDisableSandbox:b
 ToolSearch|Discover additional tools by keyword or select:name. Use discovered tools on the next request.|query! max_results:n
 EnterPlanMode|Switch to read-only research.|

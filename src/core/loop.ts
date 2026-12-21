@@ -8,7 +8,7 @@ import {schemaError} from './schema.ts'
 import {Session} from './session.ts'
 import {createProvider} from '../providers/index.ts'
 import {discoverAgents,discoverSkills,loadSkill,extraDirectories} from './skills.ts'
-import {noReplay} from '../providers/anthropic.ts'
+import {noReplay} from '../providers/transport.ts'
 import {Tools,validate} from '../tools/index.ts'
 import {agents,worktree} from '../tools/tasks.ts'
 import {Compactor,threshold,reserve} from './compaction.ts'
@@ -103,21 +103,9 @@ export class Loop {
       if(selected.model&&selected.model!=='inherit'&&!explicit.model)this.o.agentModel=selected.model
       if(selected.effort&&!opts.effort)this.o.effort=selected.effort
     }
-    if(s.resumed&&modes.includes(s.state.mode)){
-      if(explicit.mode)this.overrides.push('mode')
-      else if(['auto','acceptEdits','bypassPermissions'].includes(s.state.mode!)){
-        this.o.mode='default'
-        this.overrides.push('elevated mode reset')
-      }else this.o.mode=s.state.mode
-    }
-    if(!modes.includes(this.o.mode))throw Error('Invalid mode')
     this.billing=opts.billing||{cost:0,input:0,output:0}
     this.provider=createProvider({...opts,cwd:s.cwd})
-    if(s.resumed&&typeof s.state.model==='string'&&s.state.model){
-      if(explicit.model)this.overrides.push('model')
-      else this.provider.model=s.state.model
-    }
-    if(s.resumed)this.persist()
+    this.restoreSettings(explicit)
     this.o.snapshot=snapshot(s,this.o)
     this.o.skills=opts.disableSlashCommands?new Map():discoverSkills(s.cwd,extra,this.o.pluginSkillRoots,!!this.o.safeMode)
     this.o.effort=effortLevel(this.o.effort)
@@ -142,6 +130,23 @@ export class Loop {
     this.contexts.push(...r.context)
     if(this.o.includeHookEvents)this.emit('system',{subtype:'hook_response',hook_event_name:event,context:r.context})
     return r
+  }
+  restoreSettings(explicit:any){
+    const s=this.session
+    this.overrides=[]
+    if(s.resumed&&modes.includes(s.state.mode)){
+      if(explicit.mode)this.overrides.push('mode')
+      else if(['auto','acceptEdits','bypassPermissions'].includes(s.state.mode!)){
+        this.o.mode='default'
+        this.overrides.push('elevated mode reset')
+      }else this.o.mode=s.state.mode
+    }
+    if(!modes.includes(this.o.mode))throw Error('Invalid mode')
+    if(s.resumed&&typeof s.state.model==='string'&&s.state.model){
+      if(explicit.model)this.overrides.push('model')
+      else this.provider.model=s.state.model
+    }
+    if(s.resumed)this.persist()
   }
   persist(){this.session.saveState(this.o.mode,this.provider.model)}
   setMode(mode:string){
@@ -246,7 +251,9 @@ export class Loop {
       await this.hook('PreCompact',{trigger:manual?'manual':'auto'})
       const system=template('summary.md')+(focus?'\nSummary focus requested by the user: '+focus:'')
       const payload=history.at(-1)?.role==='assistant'?[...history,{role:'user' as const,content:[text('Summarize the conversation above according to your instructions.')]}]:history
-      return prose(await this.request({system,messages:payload,max_tokens:4096},ctx))
+      const summary=await this.request({system,messages:payload,max_tokens:4096},{...ctx,event:undefined})
+      if(summary.stop_reason==='max_tokens')throw Error('Incomplete summary: max_tokens')
+      return prose(summary)
     },manual)
     if(messages!==s.messages){
       s.reset(messages)
@@ -282,6 +289,7 @@ export class Loop {
     mark('plans')
     ctx.signal=this.controller?.signal
     ctx.event=(event:any)=>this.emit('stream_event',{event})
+    ctx.onRetry=(info:any)=>this.emit('system',{subtype:'model_retry',...info})
     mark('retry_setup')
     const body={...headers,system:prompt.system,messages,tools:pool.map(({isDeferred,...t})=>t)}
     if(o.jsonSchema!==undefined)body.system.push(text('Return only valid JSON in your final answer, without Markdown. Follow this JSON Schema: '+JSON.stringify(o.jsonSchema)))
@@ -430,7 +438,7 @@ export class Loop {
       name:m.name,agent_id:m.agent_id,teammate_id:m.teammate_id,team_name:m.team_name,status:m.status,kind:'in_process_teammate',task_id:m.task_id
     }))
     for(const [id,s] of this.subagents){
-      if(!rows.some(r=>r.agent_id===id))rows.push({name:id,agent_id:id,teammate_id:undefined,team_name:undefined,status:s.status,kind:'local_agent',task_id:id})
+      if(!rows.some(r=>r.agent_id===id))rows.push({name:id,agent_id:id,teammate_id:undefined,team_name:undefined,status:this.tools.jobs.completed.get(id)?.status??s.status,kind:'local_agent',task_id:id})
     }
     return {self:this.o.agentName||'main',agents:q?rows.filter(r=>JSON.stringify(r).toLowerCase().includes(q)):rows}
   }
@@ -618,11 +626,16 @@ export class Loop {
       })
       this.check()
       if(name==='EnterPlanMode'||name==='ExitPlanMode')this.persist()
-      const failed=output?.status!=='stopped'&&(output?.code!=null&&output.code!==0||!!output?.timedOut)
+      const failed=output?.status!=='stopped'&&(output?.status==='failed'||output?.code!=null&&output.code!==0||!!output?.timedOut)
       if(failed)throw Error(JSON.stringify(output))
       if(name==='TaskCreate')await this.hook('TaskCreated',{task:output})
       if(name==='TaskUpdate'&&input.status==='completed')await this.hook('TaskCompleted',{task:output})
       await this.hook('PostToolUse',{...data(),tool_response:output})
+      if((name==='Edit'||name==='Write')&&output?.diff){
+        // The structured patch duplicates the same lines already in diff.
+        const {structuredPatch,...summary}=output
+        return finish(JSON.stringify(summary))
+      }
       return finish(name==='Read'&&output?.type==='image'?[output]:JSON.stringify(output))
     }catch(e:any){
       if(noReplay(e)||e.message==='max_budget_usd'||e.name==='AbortError')throw e
@@ -681,7 +694,7 @@ export class Loop {
     const controller=this.controller=new AbortController()
     const abort=()=>controller.abort()
     signal?.addEventListener('abort',abort,{once:true})
-    let fresh=true,continuations=0,corrected=false
+    let fresh=true,continuations=0,corrected=false,singleEdits=0
     try{
       await this.hook('UserPromptSubmit',{prompt,attachments:attachmentMetadata(attachments)})
       s.beginTurn()
@@ -746,6 +759,10 @@ export class Loop {
         }
         fresh=false
         const results=await this.batch(calls)
+        // Vary only the next request's reminder, never the cached system/tools.
+        singleEdits=calls.length===1&&calls[0].name==='Edit'&&!results[0].is_error?singleEdits+1:0
+        if(singleEdits===3||singleEdits===8)this.contexts.push(
+          'Batch remaining non-overlapping Edits in one response. For a large rewrite of a fully read file, use one Write. Verify the batch together.')
         s.append(assistant,{role:'user',content:results})
       }
       throw Error('max_turns')

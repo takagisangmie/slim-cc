@@ -33,7 +33,7 @@ export function streamImage(block:any){
 }
 function readBaseline(s:Session,file:string){
   const r=s.readFileState.get(file)
-  if(!r||r.isPartialView)throw Error('Read it first before writing to it.')
+  if(!r||r.isPartialView)throw Error('Read it first in full before writing. Use Read without offset or limit, with allow_large=true for a capped file.')
   const old=fs.readFileSync(file,'utf8')
   if(r.contentHash?sha(old)!==r.contentHash:old!==r.content)throw Error('stale_read')
   return old
@@ -65,7 +65,12 @@ export async function fileTool(s:Session,name:string,i:any){
       if(truncatedByTokenCap)view=view.slice(0,cap)
     }
     const partial=start>0||view.length<lines.length||truncatedByTokenCap
-    s.readFileState.set(file,{...baseline(file,partial?view.join('\n'):content,partial),offset:start+1,limit:i.limit})
+    // A later range check should not invalidate an unchanged full read. A
+    // partial read of changed bytes must never grant a new write baseline.
+    const previous=s.readFileState.get(file)
+    if(partial&&previous&&!previous.isPartialView&&previous.contentHash===sha(bytes)){
+      previous.timestamp=previous.mtimeMs=Math.floor(after.mtimeMs)
+    }else s.readFileState.set(file,{...baseline(file,partial?view.join('\n'):content,partial),offset:start+1,limit:i.limit})
     return {file,content:view.map((l,j)=>(start+j+1)+'\t'+l).join('\n'),isPartialView:partial,startLine:start+1,numLines:view.length,totalLines:lines.length,
       ...(truncatedByTokenCap?{truncatedByTokenCap:true}:{}) }
   }
@@ -79,12 +84,10 @@ export async function fileTool(s:Session,name:string,i:any){
     let parts=old.split(i.old_string),replacement=i.new_string
     const pureCRLF=old.includes('\r\n')&&!/(?<!\r)\n/.test(old)
     // Read displays LF separators. Prefer exact matches in mixed-ending files.
-    if(parts.length===1&&old.includes('\r\n')&&!i.old_string.includes('\r\n')){
-      parts=old.split(i.old_string.replace(/\n/g,'\r\n'))
+    if(parts.length===1&&old.includes('\r\n')&&i.old_string.includes('\n')){
+      parts=old.split(i.old_string.replace(/\r?\n/g,'\r\n'))
       replacement=i.new_string.replace(/\r?\n/g,'\r\n')
-    }else if(parts.length>1&&pureCRLF&&!i.old_string.includes('\r\n')&&i.new_string.includes('\n')&&!i.new_string.includes('\r\n')){
-      replacement=i.new_string.replace(/\n/g,'\r\n')
-    }
+    }else if(pureCRLF)replacement=i.new_string.replace(/\r?\n/g,'\r\n')
     count=parts.length-1
     if(!count)throw Error('old_string not found. Read the current file and copy the exact text including whitespace.')
     if(count>1&&!i.replace_all)throw Error('Multiple matches. Include more surrounding context or use replace_all to change every match.')

@@ -29,7 +29,7 @@ import {OpenAIResponses} from '../src/providers/responses.ts'
 import {resolveAuth} from '../src/core/auth.ts'
 import {Hooks} from '../src/core/hooks.ts'
 import {TaskGraph,worktree} from '../src/tools/tasks.ts'
-import {save,childEnv,available,executable} from '../src/core/shared.ts'
+import {modelIdleMs,save,childEnv,available,executable} from '../src/core/shared.ts'
 
 const win=process.platform==='win32'
 const root=path.resolve(import.meta.dirname,'..')
@@ -70,11 +70,11 @@ test('Messages path, headers and SSE text, thinking, tool input and usage',async
   assert.equal(body.model,opts.model)
   assert.equal(body.max_tokens,131072)
 })
-test('missing start and incomplete blocks each trigger one JSON retry',async t=>{
+test('missing start and incomplete blocks retry in stream mode',async t=>{
   for(const events of [frames(ok).slice(1),frames(ok).slice(0,3)]){
     const o=await mock(t,{events},ok)
     assert.deepEqual(await new Anthropic(o).send({}),ok)
-    assert.deepEqual(o.requests.map(x=>x.body.stream),[true,false])
+    assert.deepEqual(o.requests.map(x=>x.body.stream),[true,true])
   }
 })
 test('connection loss, 429 and 529 retry',async t=>{
@@ -554,7 +554,7 @@ test('OpenAI SSE reconstructs interleaved calls, reasoning, usage and tool repli
   assert.deepEqual([read.role,read.tool_call_id,glob.role,glob.tool_call_id],['tool','a','tool','b'])
   assert.match(read.content,/中文/)
 })
-test('OpenAI incomplete SSE retries as JSON, suffix handling and terminal failures',async t=>{
+test('OpenAI incomplete SSE retries as SSE and accepts a JSON response, suffix handling and terminal failures',async t=>{
   const o=await mock(t,{events:[{choices:[{delta:{content:'partial'}}]}]},chatJSON('recovered'),
     {json:{choices:[{message:{reasoning_content:'plan',content:null,tool_calls:[{id:'z',function:{name:'Read',arguments:'{"file_path":"z"}'}}]}}]}},
     error('tool_history_mismatch',529))
@@ -563,7 +563,7 @@ test('OpenAI incomplete SSE retries as JSON, suffix handling and terminal failur
   const direct=new OpenAICompat({...o,baseURL:o.baseURL+'/v1/chat/completions',stream:false})
   assert.deepEqual((await direct.send({})).content,[{type:'thinking',thinking:'plan'},{type:'tool_use',id:'z',name:'Read',input:{file_path:'z'}}])
   await assert.rejects(direct.send({}),/tool_history_mismatch/)
-  assert.deepEqual(o.requests.map(x=>x.body.stream),[true,false,false,false])
+  assert.deepEqual(o.requests.map(x=>x.body.stream),[true,true,false,false])
   assert.ok(o.requests.every(x=>x.url==='/provider/v1/chat/completions'))
 })
 test('auth flags, environment and persisted credentials respect scope, redaction and logout',async t=>{
@@ -1011,57 +1011,140 @@ test('backup restoration is opt-in, validates JSON before replacing and preserve
   assert.equal(JSON.parse(await cli(cwd,{env},['doctor','--settings',settings])).model,'from-backup')
 })
 
-test('both providers use a ten-minute HTTP deadline with environment and option overrides',async t=>{
-  const timeout=t.mock.method(AbortSignal,'timeout')
-  t.after(()=>{delete process.env.CLAUDE_HTTP_TIMEOUT_MS})
-  for(const [Provider,reply] of [[Anthropic,ok],[OpenAICompat,chatJSON('done')]] as const){
-    delete process.env.CLAUDE_HTTP_TIMEOUT_MS
-    const o=await mock(t,reply,reply,reply,reply,reply)
-    const provider=new Provider(o)
-    await provider.send({})
-    process.env.CLAUDE_HTTP_TIMEOUT_MS='900000'
-    await provider.send({})
-    await new Provider({...o,timeout:45678}).send({})
-    process.env.CLAUDE_HTTP_TIMEOUT_MS='0'
-    await provider.send({})
-    process.env.CLAUDE_HTTP_TIMEOUT_MS='2147483648'
-    await provider.send({})
-    assert.deepEqual(timeout.mock.calls.map(c=>c.arguments[0]),[600000,900000,45678,600000,600000])
-    timeout.mock.resetCalls()
+
+const modelProviders=[Anthropic,OpenAICompat,OpenAIResponses] as const
+const responsesOK={status:'completed',output:[{type:'message',content:[{type:'output_text',text:'done'}]}]}
+const modelReplies=[ok,chatJSON('done'),{json:responsesOK}]
+test('model HTTP idle timeout uses ten minutes, environment and explicit overrides',t=>{
+  const old=process.env.CLAUDE_HTTP_TIMEOUT_MS
+  t.after(()=>{if(old===undefined)delete process.env.CLAUDE_HTTP_TIMEOUT_MS;else process.env.CLAUDE_HTTP_TIMEOUT_MS=old})
+  delete process.env.CLAUDE_HTTP_TIMEOUT_MS
+  assert.equal(modelIdleMs(),600000)
+  process.env.CLAUDE_HTTP_TIMEOUT_MS='900000'
+  assert.equal(modelIdleMs(),900000)
+  assert.equal(modelIdleMs(45678),45678)
+  for(const bad of ['0','-10','1.5','2147483648','invalid']){
+    process.env.CLAUDE_HTTP_TIMEOUT_MS=bad
+    assert.equal(modelIdleMs(),600000)
   }
 })
-
-test('model HTTP deadlines cover active SSE streams and preserve caller cancellation',async t=>{
+test('model HTTP idle clock refreshes on meaningful SSE events beyond a full timeout on all protocols',async t=>{
+  const ms=350
   const server=createServer((req,res)=>{
     req.resume()
     res.writeHead(200,{'content-type':'text/event-stream'})
-    const event=req.url?.endsWith('/messages')?frames(ok)[0]:{choices:[{delta:{content:'partial'}}]}
-    res.write('data: '+JSON.stringify(event)+'\n\n')
-    const heartbeat=setInterval(()=>res.write(': ping\n\n'),20)
+    const parts=['d','o','n','e']
+    const events=req.url!.endsWith('/messages')?frames(ok):req.url!.endsWith('/responses')?[
+      {type:'response.created',response:{id:'r'}},
+      {type:'response.output_item.added',item:{id:'i',type:'message',content:[]}},
+      ...parts.map(delta=>({type:'response.output_text.delta',item_id:'i',delta})),
+      {type:'response.completed',response:responsesOK}
+    ]:[{choices:[{delta:{role:'assistant'}}]},...parts.map(content=>({choices:[{delta:{content}}]})),
+        {choices:[{delta:{},finish_reason:'stop'}]},'[DONE]']
+    function write(){
+      const item=events.shift()
+      res.write('data: '+(typeof item==='string'?item:JSON.stringify(item))+'\r\n\r\n')
+      if(!events.length){clearInterval(interval);res.end()}
+    }
+    const interval=setInterval(write,80)
+    res.on('close',()=>clearInterval(interval))
+    write()
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{server.closeAllConnections();server.close()})
+  const baseURL='http://127.0.0.1:'+(server.address() as any).port
+  await Promise.all(modelProviders.map(async Provider=>{
+    const p=new Provider({apiKey:'local',baseURL,retries:0,timeout:ms})
+    const start=Date.now()
+    const reply=await p.send({},{signal:AbortSignal.timeout(5000)})
+    assert.equal(reply.content[0].text,'done')
+    assert.ok(Date.now()-start>ms)
+  }))
+})
+test('model HTTP idle timeout ignores comment and JSON pings, covers first packet, and preserves cancellation',async t=>{
+  const server=createServer((req,res)=>{
+    req.resume()
+    if(req.url?.startsWith('/silent/'))return
+    res.writeHead(200,{'content-type':'text/event-stream'})
+    const event=req.url?.endsWith('/messages')?frames(ok)[0]:req.url?.endsWith('/responses')?
+      {type:'response.created',response:{id:'r'}}:{choices:[{delta:{content:'partial'}}]}
+    if(!req.url?.startsWith('/ping/'))res.write('data: '+JSON.stringify(event)+'\n\n')
+    const heartbeat=setInterval(()=>res.write(': ping\n\ndata: {"type":"ping"}\n\n'),15)
     res.on('close',()=>clearInterval(heartbeat))
   })
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
-  t.after(()=>{
-    delete process.env.CLAUDE_HTTP_TIMEOUT_MS
-    server.closeAllConnections()
-    server.close()
+  t.after(()=>{delete process.env.CLAUDE_HTTP_TIMEOUT_MS;server.closeAllConnections();server.close()})
+  const base='http://127.0.0.1:'+(server.address() as any).port
+  process.env.CLAUDE_HTTP_TIMEOUT_MS='350'
+  await Promise.all(modelProviders.map(async Provider=>{
+    for(const path of ['/silent','/ping','/active']){
+      const p=new Provider({apiKey:'local',baseURL:base+path,retries:0})
+      let received=0
+      await assert.rejects(p.send({},{signal:AbortSignal.timeout(4000),event:()=>received++}),{name:'TimeoutError'})
+      assert.equal(received,path==='/active'?1:0)
+    }
+    const cancel=new AbortController()
+    const p=new Provider({apiKey:'local',baseURL:base,timeout:1000})
+    await assert.rejects(p.send({},{signal:cancel.signal,event:()=>cancel.abort()}),{name:'AbortError'})
+  }))
+})
+test('model retries SSE API errors with one bounded backoff budget and no stream downgrade',async t=>{
+  for(const [i,Provider] of modelProviders.entries()){
+    const problem=(type:string)=>({events:[{type:'error',error:{type}}]})
+    const o=await mock(t,problem('api_error'),problem('server_error'),problem('internal_error'),modelReplies[i],
+      problem('stream_error'),problem('empty_response'),modelReplies[i])
+    const retries:any[]=[]
+    const p=new Provider(o)
+    assert.equal((await p.send({},{onRetry:(e:any)=>retries.push(e)})).content[0].text,'done')
+    assert.deepEqual(retries.map(r=>r.delay),[1,2,4])
+    assert.equal((await p.send({})).content[0].text,'done')
+    assert.equal(o.requests.length,7)
+    assert.ok(o.requests.every(r=>r.body.stream))
+  }
+})
+test('model retries transport codes from plain errors and nested causes and never retries caller cancellation',async t=>{
+  const codes=['ERR_STREAM_PREMATURE_CLOSE','ECONNRESET','EPIPE','ETIMEDOUT','ECONNABORTED','UND_ERR_SOCKET','UND_ERR_HEADERS_TIMEOUT']
+  let attempt=0,code='',success:any
+  t.mock.method(globalThis,'fetch',async()=>{
+    if(++attempt%2){
+      const cause=Object.assign(Error('transport'),{code})
+      throw code.startsWith('UND_ERR_')?Error('body failed',{cause}):cause
+    }
+    return Response.json(success)
   })
-  const baseURL='http://127.0.0.1:'+(server.address() as any).port
-  for(const Provider of [Anthropic,OpenAICompat]){
-    const p=new Provider({apiKey:'local',baseURL,retries:0})
-    process.env.CLAUDE_HTTP_TIMEOUT_MS='1000'
-    const guard=new AbortController()
-    const watchdog=setTimeout(()=>guard.abort(),5000)
-    try{
-      let received=false
-      await assert.rejects(p.send({},{signal:guard.signal,event:()=>{received=true}}),{name:'TimeoutError'})
-      assert.ok(received)
-      process.env.CLAUDE_HTTP_TIMEOUT_MS='600000'
-      const cancel=new AbortController()
-      await assert.rejects(p.send({},{signal:AbortSignal.any([guard.signal,cancel.signal]),event:()=>cancel.abort()}),{name:'AbortError'})
-      assert.ok(cancel.signal.aborted)
-    }finally{clearTimeout(watchdog)}
+  for(const [i,Provider] of modelProviders.entries()){
+    success=i?modelReplies[i].json:ok
+    const p=new Provider({apiKey:'local',baseURL:'http://127.0.0.1',retries:1,backoffMs:1})
+    for(code of codes)assert.equal((await p.send({})).content[0].text,'done')
+    const cancel=new AbortController()
+    const before=attempt
+    await assert.rejects(p.send({},{signal:cancel.signal,onRetry:()=>cancel.abort()}),{name:'AbortError'})
+    assert.equal(attempt,before+1)
+    attempt=0
+  }
+})
+test('model terminal SSE codes forbid replay across providers even inside transient errors',async t=>{
+  for(const Provider of modelProviders){
+    for(const code of ['dlp_request_denied','safety_monitor_blocked','tool_history_mismatch']){
+      const o=await mock(t,{events:[{type:'error',error:{type:'api_error',code}}]},ok)
+      await assert.rejects(new Provider(o).send({}),new RegExp(code))
+      assert.equal(o.requests.length,1)
+    }
+  }
+})
+test('model partial streams share retry budget, discard partial content and honor explicit retries including zero',async t=>{
+  const partial=[frames(ok).slice(0,-1),[{choices:[{delta:{content:'discard'}}]}],
+    [{type:'response.output_text.delta',item_id:'i',delta:'discard'}]]
+  for(const [i,Provider] of modelProviders.entries()){
+    const cut={events:partial[i]}
+    const o=await mock(t,cut,cut,error('busy',503),cut,modelReplies[i])
+    await assert.rejects(new Provider({...o,retries:0}).send({}),/Incomplete/)
+    await assert.rejects(new Provider({...o,retries:1}).send({}),/busy/)
+    assert.equal((await new Provider({...o,retries:1}).send({})).content[0].text,'done')
+    assert.equal(o.requests.length,5)
+    assert.ok(o.requests.every(r=>r.body.stream))
   }
 })
 
@@ -2197,6 +2280,109 @@ test('v9 Plugins, built-in skills, new CLI flags/subcommands, btw, copy, rename,
     JSON.stringify({type:'user',content:'ping'})+'\n')
   assert.match(sj,/"type":"user"/)
   assert.equal(o2.requests[0].headers['anthropic-beta'],'interleaved-thinking')
+})
+
+test('long edits batch disjoint patches, keep cache prefix and save one pre-turn image per file',async t=>{
+  const cwd=tmp(t),file=path.join(cwd,'note.txt'),before='one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n'
+  save(file,before)
+  const edit=(old_string:string,new_string:string)=>use('Edit',{file_path:'note.txt',old_string,new_string})
+  const o=await mock(t,message(use('Read',{file_path:'note.txt'})),
+    message(edit('one','ONE')),message(edit('two','TWO')),message(edit('three','THREE')),
+    message(edit('four','FOUR'),edit('five','FIVE'),use('Write',{file_path:'second.txt',content:'done'})),ok)
+  const l=loop(t,{...o,cwd,mode:'acceptEdits',noSessionPersistence:false})
+  assert.equal(await l.turn('update notes'),'done')
+  assert.equal(fs.readFileSync(file,'utf8'),before.toUpperCase())
+  assert.equal(fs.readFileSync(path.join(cwd,'second.txt'),'utf8'),'done')
+  const bodies=o.requests.map(r=>r.body)
+  for(const b of bodies){
+    assert.deepEqual(b.system,bodies[0].system)
+    assert.deepEqual(b.tools,bodies[0].tools)
+  }
+  assert.match(bodies[4].messages.at(-1).content.at(-1).text,/Batch remaining non-overlapping Edits/)
+  assert.equal(bodies[5].messages.at(-1).content.length,3)
+  assert.doesNotMatch(JSON.stringify(bodies[5].messages),/Batch remaining|structuredPatch/)
+  const restored=new Session({cwd,resume:l.session.id})
+  const records=restored.checkpoints[0].files.filter((v:any)=>v.file===file)
+  assert.equal(records.length,5)
+  assert.equal(records.filter((v:any)=>v.bytes!==undefined).length,1)
+  restored.rewind()
+  assert.equal(fs.readFileSync(file,'utf8'),before)
+  assert.equal(fs.existsSync(path.join(cwd,'second.txt')),false)
+})
+test('long edits retain only unchanged full baselines across partial reads and normalize CRLF replacements',async t=>{
+  const s=new Session({cwd:tmp(t)}),file_path=path.join(s.cwd,'a.txt')
+  save(file_path,'one\r\ntwo\r\nthree\r\n')
+  await fileTool(s,'Read',{file_path})
+  await fileTool(s,'Read',{file_path,limit:1})
+  await fileTool(s,'Edit',{file_path,old_string:'one\r\ntwo',new_string:'1\n2\r\n2b'})
+  assert.equal(fs.readFileSync(file_path,'utf8'),'1\r\n2\r\n2b\r\nthree\r\n')
+  save(file_path,'1\r\n2\r\nexternal change\r\n')
+  await fileTool(s,'Read',{file_path,limit:1})
+  await assert.rejects(fileTool(s,'Write',{file_path,content:'oops'}),/Read it first/)
+  assert.match(fs.readFileSync(file_path,'utf8'),/external change/)
+})
+test('native shell returns UTF-8 text and a real failing exit code without inheriting a stale failure',async t=>{
+  const s=new Session({cwd:tmp(t)})
+  const name=win?'PowerShell':'Bash'
+  const shells=[resolveShell(name)]
+  if(win&&shells[0].kind==='pwsh')shells.push(resolveShell(name,{PATH:''}))
+  for(const shell of shells){
+    const jobs=new Jobs(new Map([[name,shell]]))
+    t.after(()=>jobs.close())
+    const failed:any=await jobs.run(name,{command:win?
+      "Write-Output '中文'; node -e 'process.exit(17)' # last command":"echo 中文; exit 17"},s)
+    assert.match(failed.output,/中文/)
+    assert.equal(failed.code,17)
+    const recovered:any=await jobs.run(name,{command:win?"node -e 'process.exit(17)'; Write-Output ok":"false; echo ok"},s)
+    assert.equal(recovered.code,0)
+  }
+})
+test('long sessions route wrapped context overflow through compaction and reject truncated summaries',async t=>{
+  const o=await mock(t,{status:400,error:{type:'invalid_request_error',message:'prompt is too long: reduce input'}},
+    message(say('summary')),ok,{...message(say('partial')),stop_reason:'max_tokens'})
+  const l=loop(t,o)
+  assert.equal(await l.turn('continue'),'done')
+  assert.equal(o.requests[1].body.max_tokens,4096)
+  const prior=structuredClone(l.session.messages)
+  await assert.rejects(l.compact(),/Incomplete summary/)
+  assert.deepEqual(l.session.messages,prior)
+})
+test('long sessions resume saved plan and model via REPL and discard prior temporary permissions',async t=>{
+  const cwd=tmp(t),o=await mock(t,message(use('Write',{file_path:'forbidden',content:'no'})),ok)
+  const s=new Session({cwd})
+  s.saveState('plan','saved-model')
+  const out=await cli(cwd,o,[],'/permissions acceptEdits\n/resume '+s.id+'\ntry\n/exit\n')
+  assert.match(out,/plan.*saved-model.*stale_read/s)
+  assert.equal(o.requests[0].body.model,'saved-model')
+  assert.match(o.requests[1].body.messages.at(-1).content[0].content,/read-only/)
+  assert.equal(fs.existsSync(path.join(cwd,'forbidden')),false)
+})
+test('MCP serve checks advertised names, schemas, workspace and permissions before dispatch',async t=>{
+  const cwd=tmp(t)
+  save(path.join(cwd,'inside'),'ok')
+  const frames=[use('Read',{file_path:'inside'}),use('Read',{file_path:'../outside'}),
+    use('Read',{}),use('Write',{file_path:'blocked',content:'no'}),use('Agent',{prompt:'no'})]
+    .map(({name,input},id)=>JSON.stringify({id,jsonrpc:'2.0',method:'tools/call',params:{name,arguments:input}}))
+  const out=await cli(cwd,{},['mcp','serve'],frames.join('\n')+'\n')
+  const rows=out.split('\n').map(line=>JSON.parse(line))
+  assert.equal(rows[0].result.isError,false)
+  assert.match(rows[0].result.content[0].text,/ok/)
+  for(const i of [1,2,3])assert.equal(rows[i].result.isError,true)
+  assert.match(rows[1].result.content[0].text,/outside working directories/)
+  assert.match(rows[2].result.content[0].text,/Missing file_path/)
+  assert.match(rows[4].error.message,/unavailable tool/)
+  assert.equal(fs.existsSync(path.join(cwd,'blocked')),false)
+})
+test('model transport lost after an SSE tool block only executes the completed retry once',async t=>{
+  const events=frames(message(use('Write',{file_path:'bad',content:'discard'}))).slice(0,-2)
+  const o=await mock(t,{events:[...events,{type:'error',error:{type:'api_error'}}]},
+    message(use('Write',{file_path:'kept',content:'yes'})),ok)
+  const log:any[]=[],l=loop(t,{...o,mode:'acceptEdits',emit:(e:any)=>log.push(e)})
+  assert.equal(await l.turn('write'),'done')
+  assert.deepEqual(log.filter(e=>e.type==='tool_use').map(e=>e.input.file_path),['kept'])
+  assert.equal(fs.existsSync(path.join(l.session.cwd,'bad')),false)
+  assert.equal(l.turns,2)
+  assert.deepEqual(o.requests[0].body,o.requests[1].body)
 })
 
 

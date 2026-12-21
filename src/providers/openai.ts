@@ -1,6 +1,6 @@
-import {setTimeout as wait} from 'node:timers/promises'
-import {failure,Incomplete,noReplay,toolBlock} from './anthropic.ts'
-import {modelRequestSignal,outputLimit,effortLevel} from '../core/shared.ts'
+import {failure,Incomplete,noReplay,sendModel,modelJSON} from './transport.ts'
+import {toolBlock} from './anthropic.ts'
+import {outputLimit,effortLevel} from '../core/shared.ts'
 import {resolveAuth} from '../core/auth.ts'
 
 function textOf(value:any):string{
@@ -44,11 +44,12 @@ export function chatRequest(body:any,maxTokens?:number,level?:string){
   return {messages,...(effort?{reasoning_effort:effort}:{}),
     max_tokens:outputLimit(body.max_tokens===undefined?maxTokens:body.max_tokens),...(tools?.length?{tools}:{})}
 }
-async function completion(response:Response,event?:Function){
+async function completion(response:Response,event:Function,activity:()=>void){
   const calls=new Map<number,any>()
   let id,model,finish,usage:any={},text='',thinking='',done=false
   function accept(data:any){
-    if(data.error||noReplay(data.choices?.[0]?.finish_reason))throw failure(data)
+    if(!data)throw new Incomplete('empty_response')
+    if(data.error||data.type==='error'||noReplay(data.choices?.[0]?.finish_reason))throw failure(data)
     id??=data.id
     model??=data.model
     if(data.usage)usage=data.usage
@@ -76,8 +77,12 @@ async function completion(response:Response,event?:Function){
       if(value==='[DONE]'){done=true;return}
       let data
       try{data=JSON.parse(value)}catch{throw new Incomplete('Invalid SSE data')}
+      if(data?.type==='ping')return
       accept(data)
-      event?.(data)
+      if(Array.isArray(data.choices)&&(data.choices.length||data.usage)){
+        activity()
+        event(data)
+      }
     }
     for await(const chunk of response.body!.pipeThrough(new TextDecoderStream())){
       const lines=(buffer+chunk).split('\n')
@@ -87,7 +92,7 @@ async function completion(response:Response,event?:Function){
     }
     if(!done)line(buffer)
     if(!done&&!finish)throw new Incomplete('Incomplete stream')
-  }else accept(await response.json())
+  }else accept(await modelJSON(response))
   const content:any[]=[]
   const limited=finish==='length'||finish==='max_tokens'
   if(thinking)content.push({type:'thinking',thinking})
@@ -120,28 +125,8 @@ export class OpenAICompat {
     if(!this.#key)throw Error('Missing OPENAI_API_KEY or DEEPSEEK_API_KEY')
     const url=this.baseURL+(/\/chat\/completions$/.test(this.baseURL)?'':/\/v1$/.test(this.baseURL)?'/chat/completions':'/v1/chat/completions')
     const opts=this.#options,request=chatRequest(body,opts.maxTokens,opts.effort)
-    let stream=opts.stream!==false,attempt=0
-    for(;;){
-      const model=ctx.model||this.model
-      try{
-        const res=await fetch(url,{method:'POST',redirect:'error',
-          headers:{Authorization:'Bearer '+this.#key,'Content-Type':'application/json'},
-          signal:modelRequestSignal(opts.timeout,ctx.signal),
-          body:JSON.stringify({...request,model,stream,...(stream?{stream_options:{include_usage:true}}:{})})})
-        if(!res.ok){
-          const raw=await res.text()
-          let data
-          try{data=JSON.parse(raw)}catch{data=raw}
-          throw failure(data,res.status)
-        }
-        return await completion(res,ctx.event)
-      }catch(e:any){
-        if(ctx.signal?.aborted||noReplay(e))throw e
-        if(e.message==='model_blocked'&&opts.fallbackModel&&model!==opts.fallbackModel){ctx.model=opts.fallbackModel;continue}
-        if(e instanceof Incomplete&&stream){stream=false;continue}
-        if(!(e.retry||e instanceof TypeError||e.name==='TimeoutError')||attempt>=(opts.retries??2))throw e
-        await wait((opts.backoffMs??250)*2**attempt++,undefined,{signal:ctx.signal})
-      }
-    }
+    const headers={Authorization:'Bearer '+this.#key,'Content-Type':'application/json'}
+    const payload=opts.stream===false?request:{...request,stream_options:{include_usage:true}}
+    return sendModel(opts,ctx,this.model,url,headers,payload,completion)
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "slim-cc",
   "private": true,
-  "version": "2.1.351-slim.9",
+  "version": "2.1.351-slim.10",
   "type": "module",
   "engines": {"node": ">=24.18.0"},
   "scripts": {

@@ -48,7 +48,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.351-slim.9')
+  assert.equal(meta('--version'),'2.1.351-slim.10')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
   assert.match(meta('--help'),/--plugin-dir/)
@@ -343,10 +343,22 @@ test('bare executable supports new v9 REPL commands, plugin CLI, mcp serve and p
   const mcpSrv=spawnSync(bin,['mcp','serve'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000,
     input:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\n'+JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})+'\n'})
   assert.equal(mcpSrv.status,0,mcpSrv.stderr)
-  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.351-slim\.9"\}/)
+  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.351-slim\.10"\}/)
   assert.match(mcpSrv.stdout,/"tools":\[/)
 
   const dry=spawnSync(bin,['purge','--dry-run'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000})
   assert.equal(dry.status,0,dry.stderr)
   assert.equal(JSON.parse(dry.stdout).removed,false)
+})
+
+test('bare executable shares the streaming retry budget for API errors and incomplete output',async t=>{
+  const cwd=fs.mkdtempSync(path.join(temp,'retry-'))
+  const o=await mock(t,{events:[{type:'error',error:{type:'api_error'}}]},
+    {events:[{type:'message_start',message:{usage:{},content:[]}}]},ok)
+  const events:any[]=[]
+  const r=await runBinary(bin,cwd,environment(o),'retry',{backoffMs:1},()=>false,e=>events.push(e))
+  assert.equal(r.result,'done')
+  assert.equal(r.num_turns,1)
+  assert.deepEqual(o.requests.map(r=>r.body.stream),[true,true,true])
+  assert.deepEqual(events.filter(e=>e.subtype==='model_retry').map(e=>e.delay),[1,2])
 })

@@ -1,15 +1,11 @@
 import {protectKey} from '../core/guardrails.ts'
-import {modelRequestSignal,outputLimit,effortLevel} from '../core/shared.ts'
-import {setTimeout as wait} from 'node:timers/promises'
+import {outputLimit,effortLevel} from '../core/shared.ts'
+import {failure as modelFailure,Incomplete as StreamIncomplete,noReplay as terminalFailure,sendModel,modelJSON} from './transport.ts'
 
-const terminal = /dlp_request_denied|safety_monitor_blocked|tool_history_mismatch/
-export const noReplay=(e:any)=>terminal.test(String(e))
-export function failure(data:any,status=0){
-  const body=JSON.stringify(data)
-  const code=body.match(terminal)?.[0] || body.match(/model_blocked/)?.[0] || data?.error?.type || 'http_'+status
-  return Object.assign(new Error(String(code)),{retry:[429,529,500,502,503,504].includes(status)||['overloaded_error','rate_limit_error'].includes(code)})
-}
-export class Incomplete extends Error {}
+// Retain the existing provider exports for callers that classify failures.
+export const failure=modelFailure
+export const Incomplete=StreamIncomplete
+export const noReplay=terminalFailure
 
 // A complete call before a cutoff is still usable. Never run partial arguments.
 export function toolBlock(block:any,limited:boolean,last=true){
@@ -70,7 +66,13 @@ function cachedBody(body:any){
   }
   return payload
 }
-async function streamMessage(response:Response,event:Function){
+async function streamMessage(response:Response,event:Function,activity:()=>void){
+  if(!response.headers.get('content-type')?.includes('text/event-stream')){
+    const msg=await modelJSON(response)
+    if(!msg)throw new Incomplete('empty_response')
+    if(msg.error||msg.type==='error'||noReplay(msg.stop_reason))throw failure(msg)
+    return finishMessage(msg)
+  }
   const blocks=new Map<number,any>(),args=new Map<number,string>(),done=new Map<number,any>()
   let msg:any,stop=false,buffer=''
   function frame(raw:string){
@@ -78,15 +80,17 @@ async function streamMessage(response:Response,event:Function){
     if(!data||data==='[DONE]')return
     let x
     try{x=JSON.parse(data)}catch{throw new Incomplete()}
+    if(!x||x.type==='ping')return
     const i=x.index,d=x.delta
-    if(x.type==='error'||x.error||terminal.test(x.delta?.stop_reason))throw failure(x)
-    event(x)
+    if(x.type==='error'||x.error||noReplay(x.delta?.stop_reason)||noReplay(x.message?.stop_reason))throw failure(x)
     switch(x.type){
-      case 'message_start': msg={...x.message,usage:{...x.message.usage}};break
+      case 'message_start':
+        if(!x.message)throw new Incomplete()
+        msg={...x.message,usage:{...x.message.usage}};break
       case 'content_block_start': blocks.set(i,{...x.content_block});break
       case 'content_block_delta': {
         const b=blocks.get(i)
-        if(!b) throw new Incomplete()
+        if(!b||!d)throw new Incomplete()
         if(d.type==='input_json_delta')args.set(i,(args.get(i)??'')+d.partial_json)
         for(const key of ['text','thinking','signature']) if(d.type===key+'_delta')b[key]=(b[key]||'')+d[key]
         break
@@ -103,7 +107,10 @@ async function streamMessage(response:Response,event:Function){
         if(d?.stop_reason==='max_tokens')stop=true
         break
       case 'message_stop': stop=true;break
+      default:return
     }
+    activity()
+    event(x)
   }
   for await(const chunk of response.body!.pipeThrough(new TextDecoderStream())){
     buffer+=chunk
@@ -114,7 +121,7 @@ async function streamMessage(response:Response,event:Function){
   }
   if(!stop&&buffer)frame(buffer)
   if(!msg)throw new Incomplete()
-  if(terminal.test(msg.stop_reason))throw failure(msg)
+  if(noReplay(msg.stop_reason))throw failure(msg)
   // message_delta follows content_block_stop. Parsing earlier can replay an
   // entire generation when only the final JSON fragment was cut off.
   if(msg.stop_reason!=='max_tokens'&&(blocks.size||!stop))throw new Incomplete()
@@ -140,35 +147,8 @@ export class Anthropic {
     const effort=effortLevel(body.output_config?.effort??this.options.effort)
     if(effort)request.output_config={...body.output_config,effort}
     request.max_tokens=outputLimit(body.max_tokens===undefined?this.options.maxTokens:body.max_tokens)
-    let stream=this.options.stream!==false,attempt=0
-    for(;;){
-      const model=ctx.model||this.model
-      const payload={...request,model,stream}
-      const headers:Record<string,string>={'x-api-key':this.#key,'anthropic-version':'2023-06-01','content-type':'application/json'}
-      if(this.options.betas?.length)headers['anthropic-beta']=this.options.betas.join(',')
-      try{
-        const res=await fetch(this.baseURL+'/v1/messages',{method:'POST',redirect:'error',
-          headers,
-          body:JSON.stringify(payload),signal:modelRequestSignal(this.options.timeout,ctx.signal)})
-        if(!res.ok){
-          const data=await res.text()
-          let parsed
-          try{parsed=JSON.parse(data)}catch{parsed=data}
-          throw failure(parsed,res.status)
-        }
-        if(res.headers.get('content-type')?.includes('text/event-stream'))return await streamMessage(res,ctx.event||(()=>{}))
-        const msg=await res.json()
-        if(msg.error||msg.type==='error'||terminal.test(msg.stop_reason))throw failure(msg)
-        return finishMessage(msg)
-      }catch(e:any){
-        if(ctx.signal?.aborted||noReplay(e))throw e
-        if(e.message==='model_blocked'&&this.options.fallbackModel&&model!==this.options.fallbackModel){
-          ctx.model=this.options.fallbackModel;continue
-        }
-        if(e instanceof Incomplete&&stream){stream=false;continue}
-        if(!(e.retry||e instanceof TypeError||e.name==='TimeoutError')||attempt>= (this.options.retries??2))throw e
-        await wait((this.options.backoffMs??250)*2**attempt++,undefined,{signal:ctx.signal})
-      }
-    }
+    const headers:Record<string,string>={'x-api-key':this.#key,'anthropic-version':'2023-06-01','content-type':'application/json'}
+    if(this.options.betas?.length)headers['anthropic-beta']=this.options.betas.join(',')
+    return sendModel(this.options,ctx,this.model,this.baseURL+'/v1/messages',headers,request,streamMessage)
   }
 }

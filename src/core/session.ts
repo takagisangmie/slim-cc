@@ -110,9 +110,12 @@ export class Session {
   }
   snapshot(file:string,next:string){
     if(!this.active)this.capture()
+    const files=this.checkpoints.at(-1).files
+    // Rewind needs one pre-turn image per file and the latest post-write hash.
+    const seen=files.some((entry:any)=>entry.file===file)
     const r={type:'snapshot',grouped:this.active,file,after:sha(next),
-      bytes:fs.existsSync(file)?fs.readFileSync(file).toString('base64'):null}
-    this.checkpoints.at(-1).files.push(r)
+      bytes:seen?undefined:fs.existsSync(file)?fs.readFileSync(file).toString('base64'):null}
+    files.push(r)
     this.record(r)
   }
   changes(roots:string[],count:number){

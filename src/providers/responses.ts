@@ -1,6 +1,6 @@
-import {setTimeout as wait} from 'node:timers/promises'
-import {failure,Incomplete,noReplay,toolBlock} from './anthropic.ts'
-import {modelRequestSignal,outputLimit,effortLevel} from '../core/shared.ts'
+import {failure,Incomplete,noReplay,sendModel,modelJSON} from './transport.ts'
+import {toolBlock} from './anthropic.ts'
+import {outputLimit,effortLevel} from '../core/shared.ts'
 import {resolveAuth} from '../core/auth.ts'
 
 function textOf(value:any):string{
@@ -71,8 +71,8 @@ function finishResponse(r:any){
     usage:{input_tokens:Math.max(0,(u.input_tokens??0)-cached),output_tokens:u.output_tokens??0,
       ...(cached?{cache_read_input_tokens:cached}:{})}}
 }
-async function parseResponse(response:Response,event?:Function){
-  if(!response.headers.get('content-type')?.includes('text/event-stream'))return finishResponse(await response.json())
+async function parseResponse(response:Response,event:Function,activity:()=>void){
+  if(!response.headers.get('content-type')?.includes('text/event-stream'))return finishResponse(await modelJSON(response))
   let buffer='',completed:any,done=false
   const items=new Map<string,any>(),order:string[]=[]
   const ensure=(id:string,init:any)=>{
@@ -86,20 +86,24 @@ async function parseResponse(response:Response,event?:Function){
     let x:any
     try{x=JSON.parse(data)}catch{throw new Incomplete('Invalid SSE data')}
     if(x.type==='error'||x.type==='response.failed'||x.error)throw failure(x.response||x)
-    event?.(x)
+    if(typeof x.type!=='string'||!x.type.startsWith('response.')||x.type==='response.ping')return
+    activity()
+    event(x)
     if(x.type==='response.output_item.added'&&x.item){
       const id=x.item.id||String(x.output_index??order.length)
       ensure(id,{...x.item})
     }else if(x.type==='response.output_text.delta'){
       const id=x.item_id||String(x.output_index??0)
       const item=ensure(id,{type:'message',content:[{type:'output_text',text:''}]})
-      item.content??=[{type:'output_text',text:''}]
-      item.content[0].text+=x.delta||''
+      item.content??=[]
+      const part=item.content[x.content_index??0]??={type:'output_text',text:''}
+      part.text=(part.text||'')+(x.delta||'')
     }else if(x.type==='response.reasoning_summary_text.delta'){
       const id=x.item_id||String(x.output_index??0)
       const item=ensure(id,{type:'reasoning',summary:[{text:''}]})
-      item.summary??=[{text:''}]
-      item.summary[0].text+=x.delta||''
+      item.summary??=[]
+      const part=item.summary[x.summary_index??0]??={type:'summary_text',text:''}
+      part.text=(part.text||'')+(x.delta||'')
     }else if(x.type==='response.function_call_arguments.delta'){
       const id=x.item_id||String(x.output_index??0)
       const item=ensure(id,{type:'function_call',arguments:''})
@@ -121,8 +125,8 @@ async function parseResponse(response:Response,event?:Function){
   }
   if(!done&&buffer)frame(buffer)
   if(completed)return finishResponse(completed)
-  if(!done&&!order.length)throw new Incomplete('Incomplete stream')
-  return finishResponse({status:done?'completed':'incomplete',output:order.map(id=>items.get(id))})
+  if(!done)throw new Incomplete('Incomplete stream')
+  return finishResponse({status:'completed',output:order.map(id=>items.get(id))})
 }
 export class OpenAIResponses {
   baseURL:string
@@ -140,28 +144,7 @@ export class OpenAIResponses {
     if(!this.#key)throw Error('Missing OPENAI_API_KEY')
     const url=this.baseURL+(/\/responses$/.test(this.baseURL)?'':/\/v1$/.test(this.baseURL)?'/responses':'/v1/responses')
     const opts=this.#options,request=responsesRequest(body,opts.maxTokens,opts.effort)
-    let stream=opts.stream!==false,attempt=0
-    for(;;){
-      const model=ctx.model||this.model
-      try{
-        const res=await fetch(url,{method:'POST',redirect:'error',
-          headers:{Authorization:'Bearer '+this.#key,'Content-Type':'application/json'},
-          signal:modelRequestSignal(opts.timeout,ctx.signal),
-          body:JSON.stringify({...request,model,stream})})
-        if(!res.ok){
-          const raw=await res.text()
-          let data
-          try{data=JSON.parse(raw)}catch{data=raw}
-          throw failure(data,res.status)
-        }
-        return await parseResponse(res,ctx.event)
-      }catch(e:any){
-        if(ctx.signal?.aborted||noReplay(e))throw e
-        if(e.message==='model_blocked'&&opts.fallbackModel&&model!==opts.fallbackModel){ctx.model=opts.fallbackModel;continue}
-        if(e instanceof Incomplete&&stream){stream=false;continue}
-        if(!(e.retry||e instanceof TypeError||e.name==='TimeoutError')||attempt>=(opts.retries??2))throw e
-        await wait((opts.backoffMs??250)*2**attempt++,undefined,{signal:ctx.signal})
-      }
-    }
+    const headers={Authorization:'Bearer '+this.#key,'Content-Type':'application/json'}
+    return sendModel(opts,ctx,this.model,url,headers,request,parseResponse)
   }
 }

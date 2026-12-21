@@ -76,9 +76,12 @@ export class Jobs {
     if(!resolved)throw Error(name==='Bash'?'Git Bash unavailable. Use PowerShell or set CLAUDE_CODE_GIT_BASH_PATH.':'PowerShell unavailable. Use Bash or install pwsh.')
     const {kind,file:interpreter}=resolved
     const id=randomUUID(),l=limits()
-    // Windows PowerShell 5.1 otherwise writes the host's legacy code page
-    // to the pipe. Both the preview and full output file use UTF-8.
-    const command=kind==='powershell'?'[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '+input.command:input.command
+    // Console code pages can affect both Windows PowerShell and pwsh. Preserve
+    // a failing native command's exit code without reviving a stale LASTEXITCODE
+    // after a successful command. A trailing comment must not swallow the check.
+    const command=kind==='powershell'||kind==='pwsh'?
+      (win?'[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false); ':'')+
+      input.command+'\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }':input.command
     const args=kind==='bash'?['--noprofile','--norc','-c',command]:
       kind==='sh'?['-c',command]:
       kind==='cmd'?['/d','/s','/c',command]:['-NoLogo','-NoProfile','-NonInteractive','-Command',command]
@@ -112,9 +115,11 @@ export class Jobs {
         clearTimeout(timer)
         signal?.removeEventListener('abort',stop)
         this.active.delete(id)
+        let persistedOutputSize
+        if(spilled)try{persistedOutputSize=fs.statSync(file).size}catch(e){problem??=e}
         const result={id,task_id:id,status:stopped?'stopped':timedOut?'timed_out':code===0?'completed':'failed',code,shell:kind,interpreter,timedOut,output:formatPreview(),truncated:spilled,
           ...(kind==='cmd'?{diagnostic:'PowerShell is unavailable. Using cmd.exe syntax.'}:{}),
-          ...(spilled?{persistedOutputPath:file,persistedOutputSize:fs.statSync(file).size,hint:'Use Read with offset and limit to inspect the full output.'}:{})}
+          ...(spilled?{persistedOutputPath:file,persistedOutputSize,hint:'Use Read with offset and limit to inspect the full output.'}:{})}
         if(input.run_in_background)this.completed.set(id,problem?{error:problem.message}:result)
         problem?reject(problem):resolve(result)
       })

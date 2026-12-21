@@ -21,6 +21,12 @@ export function display(loop:Loop){
   }
   function emit(e:any){
     if(e.session_id!==loop.session.id)return
+    if(e.subtype==='model_retry'){
+      ready()
+      if(rendered)console.log()
+      buffer='';rendered=false
+      if(tty)console.warn('Retrying model request…')
+    }
     if(e.type==='request_build'){
       rendered=false;buffer=''
       if(tty){process.stdout.write('Waiting… Ctrl+C to interrupt');waiting=true}

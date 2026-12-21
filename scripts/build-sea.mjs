@@ -134,7 +134,12 @@ try{
   if(!image.includes(fuse+':1')||!image.includes(fs.readFileSync(blob)))throw Error('SEA resource validation failed')
   if(run(stage,['--version']).trim()!==version)throw Error('SEA smoke check failed')
   publish(output)
-  if(win&&!custom)publish(alias)
+  const sha256=createHash('sha256').update(image).digest('hex')
+  if(win&&!custom){
+    publish(alias)
+    fs.writeFileSync(path.join(path.dirname(output),'SHA256SUMS.txt'),
+      [output,alias].map(file=>sha256+'  '+path.basename(file)+'\n').join(''))
+  }
   console.log(JSON.stringify({output,platform,arch,modules:modules.length,prompts:Object.keys(assets).length,
-    bytes:image.length,sha256:createHash('sha256').update(image).digest('hex')},null,2))
+    bytes:image.length,sha256},null,2))
 }finally{fs.rmSync(stage,{force:true})}

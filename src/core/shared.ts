@@ -29,12 +29,19 @@ export function executable(name:string,env=process.env){
 export const labels = JSON.parse(template('reminders.json'))
 export const sha = (data:string|Buffer) => createHash('sha256').update(data).digest('hex')
 export const positive = (v:any,d:number) => Number.isSafeInteger(+v) && +v>0 ? +v : d
-export function modelRequestSignal(timeout?:number,signal?:AbortSignal){
+export function modelIdleMs(timeout?:number){
   const fallback=600000
   const ms=positive(timeout??process.env.CLAUDE_HTTP_TIMEOUT_MS,fallback)
   // Larger delays overflow Node's timer range and fire almost immediately.
-  const deadline=AbortSignal.timeout(ms<=0x7fffffff?ms:fallback)
-  return signal?AbortSignal.any([deadline,signal]):deadline
+  return ms<=0x7fffffff?ms:fallback
+}
+export function modelRequestSignal(timeout?:number,caller?:AbortSignal){
+  const ms=modelIdleMs(timeout),idle=new AbortController()
+  const signal=caller?AbortSignal.any([caller,idle.signal]):idle.signal
+  const timer=setTimeout(()=>idle.abort(new DOMException('Model stream idle for '+ms+' ms','TimeoutError')),ms)
+  timer.unref()
+  // Refresh one timer per attempt, never one timer per token or heartbeat.
+  return {signal,activity:()=>{if(!signal.aborted)timer.refresh()},close:()=>clearTimeout(timer)}
 }
 export function effortLevel(value:any=process.env.CLAUDE_EFFORT??process.env.CLAUDE_CODE_EFFORT_LEVEL){
   if(value!==undefined&&!['low','medium','high','xhigh','max'].includes(value))throw Error('Invalid --effort / CLAUDE_EFFORT (low, medium, high, xhigh or max)')

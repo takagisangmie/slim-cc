@@ -24,7 +24,7 @@ import {streamImage} from './tools/files.ts'
 import {agents,worktree} from './tools/tasks.ts'
 import {intervalToCron} from './tools/cron.ts'
 
-const version='2.1.351-slim.9'
+const version='2.1.351-slim.10'
 const builtinSkillNames=new Set(['review','security-review','simplify','verify','batch','debug'])
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
@@ -65,6 +65,7 @@ function writeMcpScope(scope:string,name:string,spec?:any){
 async function mcpServe(o:any){
   const loop=new Loop({...o,noSessionPersistence:true})
   try{
+    const exposed=()=>loop.tools.pool().filter(t=>!['Agent','SendMessage'].includes(t.name))
     const write=(msg:any)=>process.stdout.write(JSON.stringify(msg)+'\n')
     for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
       if(!line.trim())continue
@@ -75,14 +76,17 @@ async function mcpServe(o:any){
         if(req.method==='initialize'){
           write({jsonrpc:'2.0',id:req.id,result:{protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'slim-cc',version}}})
         }else if(req.method==='tools/list'){
-          const tools=loop.tools.pool().filter((t:any)=>!['Agent','SendMessage'].includes(t.name)).map((t:any)=>({
+          const tools=exposed().map((t:any)=>({
             name:t.name,description:t.description,inputSchema:t.input_schema
           }))
           write({jsonrpc:'2.0',id:req.id,result:{tools}})
         }else if(req.method==='tools/call'){
           const name=req.params?.name,input=req.params?.arguments||{}
-          const result=await loop.tools.run(name,input,loop,{signal:new AbortController().signal})
-          write({jsonrpc:'2.0',id:req.id,result:{content:[{type:'text',text:typeof result==='string'?result:JSON.stringify(result)}]}})
+          if(!exposed().some(t=>t.name===name))throw Error('Unknown or unavailable tool')
+          const r=await loop.tool({name,input,id:randomUUID()})
+          const content=typeof r.content==='string'?[{type:'text',text:r.content}]:
+            r.content.map(b=>({type:'image',mimeType:b.source.media_type,data:b.source.data}))
+          write({jsonrpc:'2.0',id:req.id,result:{content,isError:r.is_error}})
         }else if(req.method==='resources/list'){
           write({jsonrpc:'2.0',id:req.id,result:{resources:[]}})
         }else if(req.method==='prompts/list'){
@@ -516,11 +520,17 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
             const next=new Session({cwd:s.cwd,resume:v,noSessionPersistence:!s.persistent})
             loop.session=next
             loop.tools.s=next
-            if(loop.hooks?.session)loop.hooks.session.id=next.id
+            loop.hooks.session=next
             s=next
-            o.sessionId=next.id
+            o.sessionId=loop.o.sessionId=next.id
             loop.grants.clear()
-            print({session:next.id,...(next.state.name?{name:next.state.name}:{}),messages:next.messages.length,mode:loop.o.mode,model:loop.provider.model})
+            loop.pending=undefined
+            loop.contexts=[]
+            loop.o.mode=o.mode||'default'
+            loop.o.previousMode=undefined
+            loop.restoreSettings(o.explicit)
+            o.auth.model=loop.provider.model
+            print({session:next.id,...(next.state.name?{name:next.state.name}:{}),messages:next.messages.length,mode:loop.o.mode,model:loop.provider.model,overrides:loop.overrides,notice:'Read files again before editing (stale_read).'})
           }
           else if(cmd==='/loop'){
             const body=entry.slice(5).trim()

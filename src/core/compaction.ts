@@ -1,5 +1,5 @@
 import {labels,type Message} from './shared.ts'
-import {noReplay} from '../providers/anthropic.ts'
+import {noReplay} from '../providers/transport.ts'
 
 export const keepToolUses=12
 export const reserve=(n:number)=>Math.min(n,20000)
