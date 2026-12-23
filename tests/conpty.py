@@ -57,7 +57,7 @@ def run():
     ri, wi = pipe()
     ro, wo = pipe()
     pc = H()
-    hr = api("CreatePseudoConsole", c.c_long, D, H, H, D, P)(112 | 36<<16, ri, wo, 0, c.byref(pc))
+    hr = api("CreatePseudoConsole", c.c_long, D, H, H, D, P)(320 | 36<<16, ri, wo, 0, c.byref(pc))
     if hr:
         raise OSError("CreatePseudoConsole failed: %x" % hr)
     close(ri)
