@@ -1,3 +1,4 @@
+import {interactiveAudit} from './windows-interactive.ts'
 import {localCases} from './local-353.ts'
 import test,{before,after} from 'node:test'
 import assert from 'node:assert/strict'
@@ -49,7 +50,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.353-slim.1')
+  assert.equal(meta('--version'),'2.1.353-slim.2')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
   assert.match(meta('--help'),/--plugin-dir/)
@@ -347,7 +348,7 @@ test('bare executable supports new v9 REPL commands, plugin CLI, mcp serve and p
   const mcpSrv=spawnSync(bin,['mcp','serve'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000,
     input:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\n'+JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})+'\n'})
   assert.equal(mcpSrv.status,0,mcpSrv.stderr)
-  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.353-slim\.1"\}/)
+  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.353-slim\.2"\}/)
   assert.match(mcpSrv.stdout,/"tools":\[/)
 
   const dry=spawnSync(bin,['purge','--dry-run'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000})
@@ -367,3 +368,9 @@ test('bare executable shares the streaming retry budget for API errors and incom
   assert.deepEqual(events.filter(e=>e.subtype==='model_retry').map(e=>e.delay),[1,2])
 })
 localCases(()=>[bin])
+
+if(win){
+  for(const shell of ['cmd','pwsh'] as const)test('real Windows ConPTY CP936 interactive '+shell,
+    {timeout:150000},t=>interactiveAudit(t,bin,shell))
+  test('real Windows ConPTY CP936 setup without a key',{timeout:45000},t=>interactiveAudit(t,bin,'cmd',false))
+}

@@ -24,7 +24,7 @@ import {streamImage} from './tools/files.ts'
 import {agents,worktree} from './tools/tasks.ts'
 import {intervalToCron} from './tools/cron.ts'
 
-const version='2.1.353-slim.1'
+const version='2.1.353-slim.2'
 const builtinSkillNames=new Set(['review','code-review','security-review','simplify','verify','batch','debug'])
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
@@ -42,7 +42,7 @@ const help=[
  '--permission-prompts host|none --replay-user-messages --include-partial-messages --forward-subagent-text',
  '--disable-slash-commands --include-hook-events --brief --restricted --safe-mode --bare -d, --debug [filter] --debug-file PATH',
  '-c, --continue -r, --resume [ID|NAME] --fork-session --session-id UUID -n, --name NAME --no-session-persistence --settings JSON|PATH',
- '/help /status /doctor /context /usage /cost /stats /model /effort /fast /permissions /allowed-tools /autocompact /plan',
+ '/help /status /doctor /context /usage /cost /stats /model /effort /fast /permissions /mode /allowed-tools /autocompact /plan',
  '/login /config /theme /vim /debug /init /memory /diff /rewind [N] /clear /history /branches /resume /rename /fork /export /copy',
  '/add-dir /cd /mcp /hooks /agents /skills /plugin /reload-plugins /todos /tasks /loop /schedule /btw /compact /retry /exit /quit',
  '/review /code-review [--stack] /security-review /simplify /verify /batch /<skill-name> [args] @file !command'
@@ -405,6 +405,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
       if(o.inputFormat==='text')p=await inlineFiles(loop,p,images,attachments??=[])
       result=await loop.turn(p,busy.signal,attachments,images)
     }catch(e:any){
+      ui?.interrupted()
       result=busy?.signal.aborted?'Interrupted':e.message
       is_error=true
       if(o.print||e.message==='max_tokens_truncated')process.exitCode=1
@@ -469,6 +470,10 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
       return await run(prompt.replace(/^say\s+(?=\/)/,''))
     }
     const tty=process.stdin.isTTY&&process.stdout.isTTY&&o.outputFormat==='text'
+    if(tty&&!o.auth.apiKey){
+      const variable=o.auth.provider==='anthropic'?'ANTHROPIC_API_KEY':'OPENAI_API_KEY'
+      console.log('No API key configured. Set '+variable+' before launch, or use /login KEY for this project. Use /config to check settings.')
+    }
     const terminal=tty?terminalInput(s.cwd,menu.names,onInterrupt):undefined
     const rl=terminal?undefined:createInterface({input:process.stdin,terminal:false,crlfDelay:Infinity})
     const lines=rl?.[Symbol.asyncIterator]()
@@ -479,7 +484,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
     })
     interrupt=keys.press
     async function question(q:string,main=false,review=false){
-      if(terminal)return terminal.question(q,busy?.signal??closing.signal,main,review)
+      if(terminal)return terminal.question(q,busy?.signal??loop.controller?.signal??closing.signal,main,review)
       // A terminal relay can pass paste markers even when stdin is a pipe.
       // readline has normalized CR/LF boundaries. Only commit an unframed EOL.
       let value='',ready=false
@@ -582,7 +587,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
             if(config.model!==prevModel)await loop.hook('PostModelSwitch',{from:prevModel,to:config.model})
             print(status(config))
           }
-          else if(cmd==='/permissions'){if(v)loop.setMode(v);print(loop.o.mode)}
+          else if(cmd==='/permissions'||cmd==='/mode'){if(v)loop.setMode(v);print(loop.o.mode)}
           else if(cmd==='/plan'){loop.setMode('plan');print('plan (read-only). Use /permissions default or approve ExitPlanMode to exit.')}
           else if(await command(loop,entry,print))continue
           else if(cmd==='/retry'){const p=loop.requeue();if(p)await run(p);else print('No recent interrupted prompt')}

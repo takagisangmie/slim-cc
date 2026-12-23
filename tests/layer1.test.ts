@@ -9,7 +9,7 @@ import {once} from 'node:events'
 import {createServer} from 'node:http'
 import http from 'node:http'
 import dns from 'node:dns/promises'
-import {terminalInput,complete,panel} from '../src/core/input.ts'
+import {terminalInput,complete,panel,consoleKeys} from '../src/core/input.ts'
 import {PassThrough,Readable} from 'node:stream'
 import {EventEmitter} from 'node:events'
 import {webFetch,publicAddress,readableHTML} from '../src/tools/web.ts'
@@ -2591,3 +2591,40 @@ test('353 TaskOutput consumed in the same turn prevents duplicate background del
 })
 
 
+
+test('Windows console burst keeps multiline input together after the host strips paste markers',()=>{
+  const keys:string[]=[],drafts:string[]=[]
+  const decoder=consoleKeys(s=>keys.push(s),s=>drafts.push(s))
+  for(const separator of ['\n','\r\n','\r']){
+    for(const chunk of ['中文',...separator,'second',...separator,'末行'])decoder.feed(chunk)
+    decoder.flush()
+    assert.equal(keys.pop(),'中文')
+    assert.equal(drafts.pop(),'\nsecond\n末行')
+    decoder.feed('\r');decoder.flush()
+    assert.equal(keys.pop(),'\r')
+  }
+  decoder.feed('hello\r');decoder.feed('\n');decoder.flush()
+  assert.deepEqual(keys,['hello\r'])
+  decoder.feed('draft\r');decoder.feed('\x03');decoder.flush()
+  assert.equal(keys.at(-1),'\x03')
+  decoder.feed('discard\r');decoder.close();decoder.flush()
+  assert.equal(keys.length,2)
+  assert.deepEqual(drafts,[])
+})
+test('terminal in inherited TERM=dumb edits wide text without leaking backspace and delete into prompts',async t=>{
+  const term=process.env.TERM
+  process.env.TERM='dumb'
+  t.after(()=>{if(term===undefined)delete process.env.TERM;else process.env.TERM=term})
+  const input:any=new PassThrough(),output=new PassThrough()
+  input.setRawMode=(v:boolean)=>input.isRaw=v
+  const terminal=terminalInput(tmp(t),[],()=>{},input,output)
+  t.after(terminal.close)
+  for(const draft of ['你好世代\x08界','你好世代\x7f界','你好甲世界\x1b[D\x1b[D\x1b[D\x1b[3~']){
+    const prompt=terminal.question('> ',AbortSignal.timeout(3000),true)
+    input.write(draft+'\r')
+    assert.equal(await prompt,'你好世界')
+  }
+  terminal.close()
+  assert.equal(input.isRaw,false)
+  assert.match(output.read().toString(),/\x1b\[\?2004l\x1b\[\?25h$/)
+})

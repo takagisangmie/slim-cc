@@ -16,7 +16,7 @@ export function display(loop:Loop){
   const color=palette(loop.o.outputFormat)
   const edits=new Map<string,string>()
   const tty=process.stdin.isTTY&&process.stdout.isTTY&&process.env.NO_COLOR===undefined
-  let buffer='',rendered=false,waiting=false
+  let buffer='',rendered=false,waiting=false,partial=false
   function ready(){
     if(waiting){process.stdout.write('\r\x1b[2K');waiting=false}
   }
@@ -45,10 +45,11 @@ export function display(loop:Loop){
       if(boundary>0){
         process.stdout.write(redact(buffer.slice(0,boundary)))
         buffer=buffer.slice(boundary)
-        rendered=true
+        rendered=partial=true
       }
     }
     if(e.type==='assistant'){
+      partial=false
       if(buffer||rendered){
         console.log(redact(buffer))
         buffer=''
@@ -80,7 +81,9 @@ export function display(loop:Loop){
     }
     if(e.type==='mcp_warning')console.warn(redact(e.message))
   }
-  return {emit,ready,rendered:()=>rendered,reset(){buffer='';rendered=false}}
+  return {emit,ready,rendered:()=>rendered,
+    interrupted(){ready();if(partial)console.log();partial=false;buffer=''},
+    reset(){buffer='';rendered=partial=false}}
 }
 
 async function local(loop:Loop,name:string,input:any){
@@ -172,6 +175,9 @@ export async function command(loop:Loop,entry:string,print:Function){
     try{
       const r=await local(loop,shell,{command})
       print(r.output+(r.persistedOutputPath?'\nFull output: '+r.persistedOutputPath:''))
+    }catch(e){
+      if(!loop.controller.signal.aborted)throw e
+      print('Interrupted')
     }finally{loop.controller=undefined}
     return true
   }

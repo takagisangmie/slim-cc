@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import {createInterface,emitKeypressEvents} from 'node:readline'
+import {emitKeypressEvents} from 'node:readline'
+import {createInterface} from 'node:readline/promises'
+import {isatty} from 'node:tty'
 import {PassThrough} from 'node:stream'
 import {canonical,inside} from './shared.ts'
 import {redact} from './guardrails.ts'
@@ -10,7 +12,7 @@ const commands={
   context:'Estimate context and list active tools',usage:'Show raw token usage',cost:'Show cost and cache hits',
   stats:'Show combined token usage, cost, and turns',model:'[name] Show or change model',
   effort:'[low|medium|high|xhigh|max|auto|unset] Show or set reasoning effort',fast:'[on|off] Show or toggle fast mode',
-  permissions:'[mode] Show or change permissions',allowedTools:'[add|remove <rule>] View or edit allowed/denied tool rules',
+  mode:'[mode] Alias for /permissions',permissions:'[mode] Show or change permissions',allowedTools:'[add|remove <rule>] View or edit allowed/denied tool rules',
   'allowed-tools':'[add|remove <rule>] View or edit allowed/denied tool rules',
   autocompact:'[auto|<tokens>] View or set auto-compaction threshold',
   plan:'Enter read-only mode. Use /permissions default to exit',
@@ -109,8 +111,36 @@ export function pasteDecoder(keys:(s:string)=>void,insert:(s:string)=>void){
   }
 }
 
+// Some Windows hosts consume bracketed paste markers before libuv sees them.
+// Wait briefly for split CRLF or more lines. Only a real console gets this
+// fallback. Pipes must keep their existing per-line protocol.
+export function consoleKeys(keys:(s:string)=>void,insert:(s:string)=>void){
+  let pending='',timer:ReturnType<typeof setTimeout>|undefined
+  function flush(){
+    clearTimeout(timer)
+    const value=pending
+    pending=''
+    const normalized=value.replace(/\r\n?/g,'\n')
+    if(/\n[\s\S]/.test(normalized))insert(normalized)
+    else if(value)keys(value.replace(/\r\n/g,'\r'))
+  }
+  function feed(chunk:string){
+    if(chunk.includes('\x03')){
+      clearTimeout(timer);pending=''
+      keys(chunk.slice(chunk.indexOf('\x03')))
+      return
+    }
+    if(!pending&&!/[\r\n]/.test(chunk)){keys(chunk);return}
+    pending+=chunk
+    clearTimeout(timer)
+    timer=setTimeout(flush,25)
+  }
+  return {feed,flush,close(){clearTimeout(timer);pending=''}}
+}
+
 export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input:any=process.stdin,output:any=process.stdout){
   const raw=new PassThrough(),dummy=new PassThrough()
+  // The legacy wrapper disables editing on TERM=dumb, including real ConPTY.
   const rl=createInterface({input:dummy,output,terminal:true,historySize:200})
   let approval=false,chord=false
   let entered:string|undefined
@@ -164,20 +194,24 @@ export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input
       replace(index<0?draft:history[index])
     }else rl.write(str,key)
   })
-  const feed=pasteDecoder(v=>raw.write(v),v=>{
+  const insert=(v:string)=>{
     // Keep tabs and line breaks, but never emit terminal control sequences.
     v=v.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,'')
     replace(rl.line.slice(0,rl.cursor)+v+rl.line.slice(rl.cursor),rl.cursor+v.length)
-  })
+  }
+  const keys=(v:string)=>{raw.write(v)}
+  const burst=process.platform==='win32'&&input===process.stdin&&isatty(0)?consoleKeys(keys,insert):undefined
+  const feed=pasteDecoder(burst?.feed??keys,v=>{burst?.flush();insert(v)})
   const wasRaw=!!input.isRaw
   function close(){
     if(closed)return
     closed=true
     pending?.()
+    burst?.close()
     input.off('data',feed).off('end',close)
     input.setRawMode(wasRaw)
     input.pause()
-    output.write('\x1b[?2004l')
+    output.write('\x1b[?2004l\x1b[?25h')
     raw.destroy();rl.close()
   }
   rl.on('close',close)
@@ -201,7 +235,7 @@ export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input
         }
         resolve(value)
       }
-      if(queued.length)return pending(queued.shift())
+      if(queued.length&&!review)return pending(queued.shift())
       if(closed||signal.aborted)return pending()
       signal.addEventListener('abort',abort,{once:true})
       rl.setPrompt(review?label+'[Ctrl+X D] deny and continue ':label);rl.prompt(true)
