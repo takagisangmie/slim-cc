@@ -95,13 +95,17 @@ export class Session {
     if(opts.forkSession&&id)this.branch(id,opts.sessionName)
   }
   branch(parent=this.id,name?:string){
+    this.startSession({...this.state,parent,...(name?{name}:{})},this.messages.slice())
+  }
+  private startSession(state:Session['state'],messages:Message[]){
     this.id=randomUUID()
     this.dir=path.join(this.root,this.id)
-    this.state={...this.state,parent,...(name?{name}:{})}
+    this.state=state
+    this.active=false
     this.checkpoints=[]
     this.readFileState.clear()
     this.record({type:'state',...this.state})
-    this.reset(this.messages.slice())
+    this.reset(messages)
   }
   saveState(mode:string,model:string,name=this.state.name){
     if(mode===this.state.mode&&model===this.state.model&&name===this.state.name)return
@@ -179,11 +183,10 @@ export class Session {
     return {turns:count,files:changes.map(r=>r.file)}
   }
   clear(){
-    this.checkpoints=[]
-    this.readFileState.clear()
+    this.resumed=false
     this.discoveredTools.clear()
-    this.record({type:'clear'})
-    this.reset([])
+    const {mode,model}=this.state
+    this.startSession({mode,model},[])
   }
   memory(){return read(path.join(this.root,'MEMORY.md'))}
   remember(note:string){

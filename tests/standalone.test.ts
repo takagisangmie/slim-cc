@@ -50,7 +50,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.353-slim.2')
+  assert.equal(meta('--version'),'2.1.353-slim.4')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
   assert.match(meta('--help'),/--plugin-dir/)
@@ -234,6 +234,8 @@ test('bare EXE session -w uses isolated dircopy, custom agent work and lifecycle
   const events:any[]=[]
   const result=await runBinary(bin,cwd,environment(server),'run agent',{},r=>r.tool_name==='Agent',event=>events.push(event))
   assert.equal(result.result,'done')
+  assert.match(result.session_id,/^[a-f0-9-]{36}$/)
+  for(const r of server.requests)assert.equal(r.headers['x-claude-code-session-id'],result.session_id)
   const child=server.requests.filter(r=>r.body.model==='second')
   assert.equal(child.length,2)
   assert.deepEqual(child[0].body.system,child[1].body.system)
@@ -348,7 +350,7 @@ test('bare executable supports new v9 REPL commands, plugin CLI, mcp serve and p
   const mcpSrv=spawnSync(bin,['mcp','serve'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000,
     input:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\n'+JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})+'\n'})
   assert.equal(mcpSrv.status,0,mcpSrv.stderr)
-  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.353-slim\.2"\}/)
+  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.353-slim\.4"\}/)
   assert.match(mcpSrv.stdout,/"tools":\[/)
 
   const dry=spawnSync(bin,['purge','--dry-run'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000})

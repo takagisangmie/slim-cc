@@ -184,7 +184,7 @@ export class MCP {
   }
   async initialize(){
     const server=this.server
-    const init=await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:this.config.disableDirectMcpSkills?{}:{extensions:{[extension]:{}}},clientInfo:{name:'slim-cc',version:'2.1.353-slim.2'}})
+    const init=await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:this.config.disableDirectMcpSkills?{}:{extensions:{[extension]:{}}},clientInfo:{name:'slim-cc',version:'2.1.353-slim.4'}})
     this.capabilities=init?.capabilities||{}
     await this.rpc('notifications/initialized',{},true)
     const tools:Schema[]=[],appTools:Schema[]=[]

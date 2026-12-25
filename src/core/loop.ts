@@ -71,6 +71,8 @@ export class Loop {
   repeat={key:'',count:0,progress:''}
   o:any
   session:Session
+  // Subagents have separate local transcripts but belong to the launching conversation.
+  readonly parentConversationId?:string
   tools:Tools
   provider:ReturnType<typeof createProvider>
   hooks:Hooks
@@ -98,6 +100,7 @@ export class Loop {
     this.concurrency=parent?.concurrency??{active:0,limit:subagentLimit()}
     const maxTokens=outputLimit(opts.maxTokens)
     this.session=new Session(opts)
+    this.parentConversationId=parent?.parentConversationId??parent?.session.id
     const s=this.session
     this.directory=directoryKey(s.cwd)
     const extra=extraDirectories(s.cwd,opts)
@@ -247,6 +250,7 @@ export class Loop {
   }
   async request(body:any,ctx:any){
     this.check()
+    ctx.sessionId=this.parentConversationId??this.session.id
     if(this.o.agentModel)ctx.model??=this.o.agentModel
     if(this.o.effort)body.output_config={...body.output_config,effort:this.o.effort}
     const response=await this.provider.send(body,ctx)

@@ -1021,6 +1021,35 @@ test('backup restoration is opt-in, validates JSON before replacing and preserve
 const modelProviders=[Anthropic,OpenAICompat,OpenAIResponses] as const
 const responsesOK={status:'completed',output:[{type:'message',content:[{type:'output_text',text:'done'}]}]}
 const modelReplies=[ok,chatJSON('done'),{json:responsesOK}]
+test('direct model session header is printable, bounded and falls back to one run UUID across protocols',async t=>{
+  let fallback=''
+  for(const [i,Provider] of modelProviders.entries()){
+    const invalid=[undefined,null,'',' \n\t','undefined','NULL','\x00\x7f中文']
+    const o=await mock(t,...Array(invalid.length+3).fill(modelReplies[i]))
+    const p=new Provider(o)
+    for(const sessionId of invalid)await p.send({},{sessionId})
+    await p.send({},{sessionId:' abc   def\r\n\x00中文 '})
+    await p.send({},{session:{id:'x'.repeat(300)}})
+    await new Provider({...o,sessionId:'named-session'}).send({})
+    const ids=o.requests.map(r=>r.headers['x-claude-code-session-id'])
+    fallback||=ids[0]
+    assert.match(fallback,/^[a-f0-9-]{36}$/)
+    assert.deepEqual(ids,[...invalid.map(()=>fallback),'abc   def','x'.repeat(256),'named-session'])
+  }
+})
+test('an agent and its tool loop share the launching conversation header even with a shared provider',async t=>{
+  const o=await mock(t,message(use('Agent',{subagent_type:'Explore',prompt:'inspect'})),
+    message(use('Read',{file_path:'note.txt'})),message(say('child done')),ok,ok)
+  const shared=new Anthropic(o)
+  const a=loop(t,{provider:shared,mode:'bypassPermissions'}),b=loop(t,{provider:shared})
+  save(path.join(a.session.cwd,'note.txt'),'agent read')
+  assert.equal(await a.turn('delegate'),'done')
+  assert.match(JSON.stringify(o.requests[2].body.messages),/agent read/)
+  assert.equal(await b.turn('independent'),'done')
+  assert.notEqual(a.session.id,b.session.id)
+  assert.deepEqual(o.requests.map(r=>r.headers['x-claude-code-session-id']),
+    [...Array(4).fill(a.session.id),b.session.id])
+})
 test('model HTTP idle timeout uses ten minutes, environment and explicit overrides',t=>{
   const old=process.env.CLAUDE_HTTP_TIMEOUT_MS
   t.after(()=>{if(old===undefined)delete process.env.CLAUDE_HTTP_TIMEOUT_MS;else process.env.CLAUDE_HTTP_TIMEOUT_MS=old})
@@ -2248,7 +2277,8 @@ test('v9 Plugins, built-in skills, new CLI flags/subcommands, btw, copy, rename,
   save(path.join(plug,'.claude-plugin/plugin.json'),JSON.stringify({name:'my-plug',version:'1.0.0',description:'test plugin'}))
   save(path.join(plug,'skills/p-skill/SKILL.md'),'---\ndescription: plugin skill\n---\nPlugin body $ARGUMENTS')
   save(path.join(plug,'agents/p-agent.md'),'---\ndescription: plugin agent\n---\nYou are a plugin agent.')
-  const o=await mock(t,message(say('first reply')),message(say('side answer')),message(say('reviewed code')))
+  const copied='我查看了 runs/ 下的 207 份 report.json → 1,792 去重'
+  const o=await mock(t,message(say(copied)),message(say('side answer')),message(say('reviewed code')))
 
   assert.equal(JSON.parse(await cli(cwd,o,['plugin','validate',plug])).valid,true)
   assert.match(await cli(cwd,o,['--plugin-dir',plug,'skills']),/p-skill/)
@@ -2268,10 +2298,25 @@ test('v9 Plugins, built-in skills, new CLI flags/subcommands, btw, copy, rename,
   assert.match(srvOut,/"serverInfo":\{"name":"slim-cc"/)
 
   // Full REPL commands + /btw + /copy + /rename + /add-dir + /cd + /review + stream-json replay
-  const out=await cli(cwd,o,['--plugin-dir',plug],
+  // Capture the real pipe input without changing the developer's clipboard.
+  save(path.join(cwd,'capture-clipboard.cjs'),[
+    "const cp=require('node:child_process'), original=cp.spawnSync",
+    "cp.spawnSync=(file,args,opts)=>{",
+    "  const name=require('node:path').basename(file).toLowerCase()",
+    "  if(['clip.exe','pbcopy','xclip'].includes(name)){",
+    "    require('node:fs').writeFileSync('clipboard.bin',opts.input);return {status:0}",
+    "  }",
+    "  if(name==='powershell.exe'&&args.at(-1)?.includes('Get-Clipboard'))return {status:0}",
+    "  return original(file,args,opts)",
+    "}",
+    "require('node:module').syncBuiltinESMExports()"
+  ].join('\n'))
+  const out=await cli(cwd,{...o,env:{NODE_OPTIONS:'--require=./capture-clipboard.cjs'}},['--plugin-dir',plug],
     'hello\n/btw side q\n/copy\n/rename alpha-sess\n/effort xhigh\n/fast on\n/theme light\n/vim on\n/debug hooks\n/allowed-tools add Bash(echo *)\n/autocompact 150000\n/add-dir '+extra+'\n/todos\n/tasks\n/stats\n/plugin list\n/reload-plugins\n/review src\n/quit\n')
   assert.match(out,/side answer/)
-  assert.match(out,/"chars":\s*11/)
+  assert.ok(out.includes('"chars":'+copied.length))
+  assert.match(out,/"clipboard":true/)
+  assert.deepEqual(fs.readFileSync(path.join(cwd,'clipboard.bin')),win?Buffer.from('\ufeff'+copied,'utf16le'):Buffer.from(copied))
   assert.match(out,/"name":\s*"alpha-sess"/)
   assert.match(out,/"effort":\s*"xhigh"/)
   assert.match(out,/"fastMode":\s*true/)

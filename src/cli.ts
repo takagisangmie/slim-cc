@@ -24,7 +24,7 @@ import {streamImage} from './tools/files.ts'
 import {agents,worktree} from './tools/tasks.ts'
 import {intervalToCron} from './tools/cron.ts'
 
-const version='2.1.353-slim.2'
+const version='2.1.353-slim.4'
 const builtinSkillNames=new Set(['review','code-review','security-review','simplify','verify','batch','debug'])
 const help=[
  'slim-cc '+version+' [flags] [prompt]',

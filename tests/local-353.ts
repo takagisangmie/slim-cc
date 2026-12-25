@@ -48,6 +48,40 @@ export function localCases(executableArgs:()=>string[]){
     assert.equal((await closed)[0],0,err+out)
     return {out:out.trim(),err}
   }
+  for(const [provider,endpoint,reply] of [
+    ['anthropic','messages',message(say('done'))],
+    ['openai','chat/completions',{json:{choices:[{message:{content:'done'},finish_reason:'stop'}]}}],
+    ['responses','responses',{json:{status:'completed',output:[{type:'message',content:[{type:'output_text',text:'done'}]}]}}]
+  ] as const)test(provider+' session header follows retries, turns, side requests, forks, clear and cross-process resume',async t=>{
+    const f=fixture(t),original='19ba7683-21e6-4af9-8af2-21ed9d73fa77'
+    const o=await mock(t,{status:503,error:{type:'api_error'}},...Array(9).fill(reply))
+    const env={CLAUDE_PROVIDER:provider,OPENAI_BASE_URL:o.baseURL,OPENAI_API_KEY:o.apiKey,OPENAI_MODEL:o.model}
+    const input=['first','second','/btw side question','/compact','/fork','branch','/clear','/status','restart','/exit',''].join('\n')
+    const {out}=await run(f,o,['--session-id',original],input,env)
+    const [fork,cleared]=out.split(/\r?\n/).filter(line=>line.startsWith('{"session":')).map(line=>JSON.parse(line))
+    assert.equal(fork.parent,original,out)
+    assert.match(out,/Compacted.*Conversation cleared/s)
+    async function headless(args:string[]){
+      const r=await run(f,o,[...args,'-p','--output-format','json','hello'],'',env)
+      return JSON.parse(r.out).session_id
+    }
+    assert.equal(await headless(['--continue']),cleared.session)
+    assert.equal(await headless(['--resume',original]),original)
+    const fresh=await headless([])
+    assert.equal(new Set([original,fork.session,cleared.session,fresh]).size,4)
+    assert.deepEqual(o.requests.map(r=>r.headers['x-claude-code-session-id']),
+      [...Array(5).fill(original),fork.session,cleared.session,cleared.session,original,fresh])
+    for(const r of o.requests){
+      assert.equal(r.url,'/provider/v1/'+endpoint)
+      assert.match(r.headers['x-claude-code-session-id'],/^[a-f0-9-]{36}$/)
+      assert.ok(!Object.hasOwn(r.body,'session_id'))
+    }
+    const history=(i:number)=>o.requests[i].body.input??o.requests[i].body.messages
+    assert.equal(history(6).filter((m:any)=>m.role==='user').length,1)
+    assert.match(JSON.stringify(history(7)),/restart/)
+    assert.doesNotMatch(JSON.stringify(history(8)),/restart/)
+    assert.ok(!fs.existsSync(path.join(f.cwd,'.clone')))
+  })
   test('353 local diagnostics warn on literal home, validate managed sandbox and report effective override',async t=>{
     const f=fixture(t),file=path.join(f.home,'managed-settings.json')
     const env={CLAUDE_CONFIG_DIR:'~/.my-config',CLAUDE_CODE_MANAGED_SETTINGS_PATH:file}

@@ -2,10 +2,10 @@
 
 [英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.353-slim.2`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.353`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.353-slim.4`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.353`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
 > 隶属 `slim-*` 洁净室精简编码代理家族
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.353-slim.2` · Node 24 单文件 · 零遥测 · Agent Teams · 插件 · Cron · LSP · 技能 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.353-slim.4` · Node 24 单文件 · 零遥测 · Agent Teams · 插件 · Cron · LSP · 技能 · 钩子 · 工作树）
 > - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.6` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
 > - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.5` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
@@ -52,9 +52,12 @@
 在命令提示符或 PowerShell 中运行 `slim-cc.exe`。中文控制台可以保留代码页 936。启动前设置 `ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，进入后用 `/config` 查看当前配置。也可以用 `/login KEY` 将项目密钥保存到 `.clone/auth.json`。
 
 - 粘贴多行内容后按回车键发送。用上下方向键回看历史和恢复草稿，用 Tab 键补全斜杠命令和以 `@` 开头的文件路径。
+- 输入 `/copy` 复制最近一次回复，输入 `/copy 2` 复制倒数第二次回复。Windows 版向 `clip.exe` 发送 UTF-16LE 文本，避免代码页 936 下的中文乱码。若系统提供 Windows PowerShell，还会检查并移除 `clip.exe` 留在开头的额外编码标记。
 - 用 `/mode plan` 进入只读模式，用 `/permissions default` 切回默认模式。按 Ctrl+C 可中断运行中的命令或回复。空闲时连按两次 Ctrl+C 或输入 `/exit` 即可退出。
 
-### 2.1.353-slim.2 本地工作流
+### 2.1.353-slim.4 本地工作流
+
+通过 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 发出的每个模型请求都会向所配置的模型端点发送 `X-Claude-Code-Session-Id` 请求头。Command Code 等网关可据此将连续对话、工具调用、重试、压缩摘要、`/btw` 提问和子代理请求归入同一会话。请求头的值与 `/status` 显示的会话 ID 一致。`--continue` 和 `--resume` 沿用原 ID。新建对话、执行 `/fork` 或 `/clear` 会生成新 ID。开启会话持久化后，仍可用原 ID 恢复清空前的对话。
 
 - `/diff` 按仓库展示差异，检查当前目录、直属子仓库及 `--add-dir`、`/add-dir` 添加的目录。可查看已暂存和未暂存的补丁及未跟踪文件清单。没有 Git 时仍可查看会话检查点。
 - 在最上层分支运行 `/code-review --stack`。客户端沿第一父提交链查找本地分支，优先使用已有的默认分支引用作基线，按分支组织审查。Git 查询在本机完成，补丁交给已配置的模型，不会向拉取请求发布评论。
@@ -84,7 +87,7 @@ Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选�
 - 使用 `--effort low|medium|high|max` 或 `CLAUDE_EFFORT` 指定推理强度，未设置时省略该字段。可运行 `slim-cc -p --effort high --json-schema result.json "总结测试结果"`，也可直接传入 JSON。首次校验失败会要求模型纠正一次，再次失败则以非零状态退出。JSON 输出含 `structured_output`。内置校验器支持对象、数组、基础类型、常用范围约束、正则、枚举、组合条件和本地引用，不支持的关键字会明确报错。
 - 交互终端为工具进度和差异着色，设置 `NO_COLOR` 即可关闭。管道与 JSON 输出自动禁用颜色。按 Ctrl+C 可中断当前请求或前台命令，空闲提示符下连按两次 Ctrl+C 或输入 `/exit` 退出。
 
-## 2.1.353-slim.2 的上下文、输出上限与提示词缓存
+## 2.1.353-slim.4 的上下文、输出上限与提示词缓存
 
 两种协议默认配置 **500,000 词元上下文窗口**（支持 `--context-window N` 或 `CLAUDE_CONTEXT_WINDOW` 覆盖）以及每轮最多输出 **131,072 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
 
@@ -191,5 +194,5 @@ node --test tests/standalone.test.ts
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.353-slim.2` 对应上游 `2.1.353`）。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.353-slim.4` 对应上游 `2.1.353`）。
 - **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

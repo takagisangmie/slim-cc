@@ -157,11 +157,28 @@ export async function approval(question:Function,cwd:string,name:string,input:an
   return {action:'deny',reason:answer.replace(/^n(?:o)?(?:\s+|$)/i,'')||'User declined'}
 }
 
+// Some clip.exe versions retain the encoding marker as a literal U+FEFF.
+// Only repair our exact write. Clipboard content may have changed meanwhile.
+const fixClipboardBOM=[
+  "$ErrorActionPreference='Stop'",
+  '$text=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::Unicode).ReadToEnd()',
+  '$actual=Get-Clipboard -Raw',
+  '$marked=[string][char]0xfeff+$text',
+  '$crlf=$marked -replace "\\r?\\n",[Environment]::NewLine',
+  'if([string]::Equals($actual,$marked) -or [string]::Equals($actual,$crlf)){Set-Clipboard -Value $text}'
+].join(';')
 function copyClipboard(text:string){
-  const cmd=process.platform==='win32'?['clip.exe',[]]:process.platform==='darwin'?['pbcopy',[]]:['xclip',['-selection','clipboard']]
   try{
-    const r=spawnSync(cmd[0] as string,cmd[1] as string[],{input:text,stdio:['pipe','ignore','ignore'],timeout:2000})
-    return r.status===0
+    const write=(exe:string,args:string[],input:string|Buffer)=>spawnSync(exe,args,
+      {input,stdio:['pipe','ignore','ignore'],windowsHide:true,timeout:5000}).status===0
+    if(process.platform!=='win32')return process.platform==='darwin'
+      ?write('pbcopy',[],text):write('xclip',['-selection','clipboard'],text)
+    // clip.exe otherwise decodes piped bytes using the console code page.
+    const input=Buffer.concat([Buffer.from([0xff,0xfe]),Buffer.from(text,'utf16le')])
+    const system=path.join(process.env.SystemRoot||'C:\\Windows','System32')
+    if(!write(path.join(system,'clip.exe'),[],input))return false
+    const ps=path.join(system,'WindowsPowerShell','v1.0','powershell.exe')
+    return !fs.existsSync(ps)||write(ps,['-NoProfile','-NonInteractive','-STA','-Command',fixClipboardBOM],input)
   }catch{return false}
 }
 export async function command(loop:Loop,entry:string,print:Function){
@@ -213,7 +230,10 @@ export async function command(loop:Loop,entry:string,print:Function){
     case '/memory':print({files:o.snapshot.files,memory:o.snapshot.memory});break
     case '/diff':print(palette(o.outputFormat).diff(repositoryDiff(s,o.roots)));break
     case '/clear':
+      loop.persist()
       s.clear()
+      o.sessionId=s.id
+      loop.grants.clear()
       loop.contexts=[];loop.mcpQueue=[];loop.pending=undefined
       print('Conversation cleared')
       break

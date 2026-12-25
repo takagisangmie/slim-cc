@@ -1,5 +1,13 @@
 import {setTimeout as wait} from 'node:timers/promises'
+import {randomUUID} from 'node:crypto'
 import {modelRequestSignal} from '../core/shared.ts'
+
+// Direct SDK-style calls may not have a Loop. Keep one fallback for the run.
+const runId=randomUUID()
+function conversationId(value:unknown){
+  const id=typeof value==='string'?value.replace(/[^\x20-\x7e]/g,'').trim().slice(0,256).trimEnd():''
+  return !id||/^(null|undefined)$/i.test(id)?runId:id
+}
 
 const terminal=/dlp_request_denied|safety_monitor_blocked|tool_history_mismatch/
 const transient=new Set(['overloaded_error','rate_limit_error','api_error','server_error','internal_error','stream_error','empty_response'])
@@ -45,6 +53,8 @@ type Parser=(res:Response,event:(x:any)=>void,activity:()=>void)=>Promise<any>
 // The response reader belongs to the attempt. Discard partial parser state on
 // retry and keep the requested wire format, including for large generations.
 export async function sendModel(opts:any,ctx:any,defaultModel:string,url:string,headers:Record<string,string>,request:any,parse:Parser){
+  const id=conversationId(ctx.sessionId??ctx.session?.id??opts.session?.id??opts.sessionId)
+  headers={...headers,'X-Claude-Code-Session-Id':id}
   const retries=Number.isSafeInteger(opts.retries)&&opts.retries>=0?opts.retries:3
   for(let attempt=0;;){
     ctx.signal?.throwIfAborted()
