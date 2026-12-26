@@ -32,6 +32,31 @@ async function invoke(h:any,data:any){
   })
 }
 export class Hooks {
+  mcpTool?:(server:string,name:string,input:any)=>Promise<any>
+  prompt?:(prompt:string,model?:string)=>Promise<any>
+  async run(h:any,data:any){
+    if(h.type==='prompt'){
+      const input=safeJSON(data)
+      const prompt=String(h.prompt||'')
+      return await this.prompt!(prompt.includes('$ARGUMENTS')?prompt.replaceAll('$ARGUMENTS',()=>input):prompt+'\n'+input,h.model)
+    }
+    if(h.type!=='mcp_tool')return invoke(h,data)
+    // Only hooks opt into a second attempt. Ordinary tool calls may have side effects.
+    for(let attempt=0;attempt<2;attempt++){
+      try{
+        const input=JSON.parse(safeJSON(h.input??data))
+        const result=await this.mcpTool!(h.server||h.serverName,h.tool||h.toolName,input)
+        const output=result.structuredContent??JSON.parse(result.content?.find((c:any)=>c.type==='text')?.text||'null')
+        if(!output||typeof output!=='object'||Array.isArray(output))throw Error('Missing MCP hook verdict')
+        return output
+      }catch(e:any){
+        if(!attempt&&/disconnected|fetch failed|timed? ?out|expired|invalid session|ECONN|MCP HTTP (?:404|410|5\d\d)/i.test(e.message))continue
+        if(h.onFailure==='block')return {decision:'block',reason:'MCP hook unavailable'}
+        console.warn('MCP hook unavailable. Continuing without its verdict.')
+        return {}
+      }
+    }
+  }
   config:any
   session:any
   effort:string
@@ -43,11 +68,11 @@ export class Hooks {
       if(!matches(group.matcher))continue
       for(const hook of group.hooks||[group]){
         if(hook!==group&&!matches(hook.matcher))continue
-        const raw=await invoke(hook,{cwd:this.session.cwd,session_id:this.session.id,hook_event_name:event,effort:this.effort,...data,...(result.input?{tool_input:result.input}:{})})
+        const raw=await this.run(hook,{cwd:this.session.cwd,session_id:this.session.id,hook_event_name:event,effort:this.effort,...data,...(result.input?{tool_input:result.input}:{})})
         const r={...raw,...raw?.hookSpecificOutput}
         if(r.exitCode===2)throw Error(event+' blocked: '+(r.stderr||r.reason||'Hook veto'))
         const decision=r.permissionDecision||r.decision?.behavior||r.decision
-        if(r.continue===false||['deny','block'].includes(decision))throw Error(event+' blocked: '+(r.reason||r.permissionDecisionReason||'veto'))
+        if(r.ok===false||r.continue===false||['deny','block'].includes(decision))throw Error(event+' blocked: '+(r.reason||r.permissionDecisionReason||'veto'))
         if(r.updatedInput||r.decision?.updatedInput)result.input=r.updatedInput||r.decision.updatedInput
         if(decision&&result.decision!=='ask'){
           result.decision=decision

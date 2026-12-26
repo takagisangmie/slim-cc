@@ -37,6 +37,19 @@ export function sandboxDiagnostics(user:any,managed:any,platform=process.platfor
   if(platform!=='win32'&&windowsPath(sandbox))warnings.push('Windows-style sandbox paths are configured on POSIX. Use absolute POSIX paths.')
   return {sandbox,warnings}
 }
+export function ruleWarnings(permissions:any={}){
+  const warnings:string[]=[]
+  for(const kind of ['deny','ask','allow']){
+    for(const entry of permissions?.[kind]||[]){
+      const rule=typeof entry==='string'?entry:entry?.rule
+      const m=rule?.match(/^(mcp__[^()]+)\((.+)\)$/)
+      if(m&&(kind==='allow'||!/^[-\w.]+:/.test(m[2])||/^[a-z]:[\\/]/i.test(m[2])))
+        warnings.push('Invalid MCP '+kind+' rule '+rule+'. Use deny or ask with a named parameter, e.g. '+m[1]+'(path:C:/work/*).')
+      if(/^Write\(path\)$/i.test(rule))warnings.push('Write(path) matches a literal filename. Supply a real file or glob.')
+    }
+  }
+  return warnings
+}
 export function settingsFor(cwd:string,explicit:any={}){
   cwd=canonical(cwd)
   const safeMode=!!(explicit.safeMode||process.env.CLAUDE_CODE_SAFE_MODE==='1')
@@ -55,7 +68,7 @@ export function settingsFor(cwd:string,explicit:any={}){
     seen.add(file)
     const layer=config(file)
     // Never turn project settings into arbitrary CLI options or a credential endpoint.
-    for(const key of ['model','effort','maxTokens','contextWindow','timeout','autoMemory','worktree','sandbox','maxTurns','autoCompactWindow','fallbackModel','moveContext','teammateMode','enabledPlugins','fastMode','theme','vimMode']){
+    for(const key of ['model','availableModels','enforceAvailableModels','effort','maxTokens','contextWindow','timeout','autoMemory','worktree','sandbox','maxTurns','autoCompactWindow','fallbackModel','moveContext','teammateMode','enabledPlugins','fastMode','theme','vimMode']){
       if(Object.hasOwn(layer,key))settings[key]=layer[key]
     }
     if(layer.excludeDynamicSystemPromptSections!==undefined)settings.moveContext=!!layer.excludeDynamicSystemPromptSections
@@ -87,7 +100,9 @@ export function settingsFor(cwd:string,explicit:any={}){
   const managed=file?config(path.resolve(file)):{}
   const diagnostics=sandboxDiagnostics(merged.sandbox,managed.sandbox)
   merged.sandbox=diagnostics.sandbox
-  merged.warnings=[configWarning(),...diagnostics.warnings].filter(Boolean)
+  merged.warnings=[configWarning(),...diagnostics.warnings,...ruleWarnings(permissions)].filter(Boolean)
+  if(Array.isArray(managed.availableModels))merged.availableModels=managed.availableModels
+  if(managed.enforceAvailableModels===true)merged.enforceAvailableModels=true
   if(managed.disableDirectMcpSkills===true)merged.disableDirectMcpSkills=true
   if(permissions)merged.permissions=permissions
   if((explicit.bare||safeMode)&&merged.autoMemory===undefined)merged.autoMemory=false

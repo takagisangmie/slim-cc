@@ -106,7 +106,7 @@ export async function interactiveAudit(t:any,bin:string,shell:'cmd'|'pwsh',confi
     }
     await wait(at,expected,expected===label?'':label)
   }
-  await wait(0,configured?label:'[default | claude-sonnet-4-6] >')
+  await wait(0,configured?label:'[default | claude-sonnet-5-6] >')
   assert.match(plain(out),/MODE 936 936 \d+ \d+ cursor 1/)
   assert.doesNotMatch(plain(out),/OAuth|sign in|Exception|Traceback/i)
   if(!configured){
@@ -140,6 +140,8 @@ export async function interactiveAudit(t:any,bin:string,shell:'cmd'|'pwsh',confi
     label='[default | switched] >'
     await step('/model switched',label)
     await step('/effort','"effort":"auto"')
+    await wait(send('\x18='),'Effort high',label)
+    await wait(send('\x18-'),'Effort medium',label)
     await step('/effort high','"effort":"high"')
     await step('read','工具已完成')
     assert.match(results.at(-1).content,/旧值/)

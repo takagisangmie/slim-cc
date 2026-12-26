@@ -56,6 +56,7 @@ async function completion(response:Response,event:Function,activity:()=>void){
     const choice=data.choices?.[0]
     if(!choice)return
     finish=choice.finish_reason??finish
+    if(/^content_filter(?:ed)?$/i.test(finish)||choice.message?.refusal||choice.delta?.refusal)throw Error('content_filter')
     const d=choice.delta||choice.message||{}
     text+=textOf(d.content)
     thinking+=d.reasoning_content||''

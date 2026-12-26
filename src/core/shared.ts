@@ -77,9 +77,24 @@ export function inside(root:string,p:string){
   const r=path.relative(root,p)
   return !path.isAbsolute(r)&&r!=='..'&&!r.startsWith('..'+path.sep)
 }
+export function atomicWrite(file:string,value:string|Buffer,beforeCommit?:()=>void|(()=>void)){
+  const temp=path.join(path.dirname(file),'.slim-'+randomUUID()+'.tmp')
+  const old=fs.lstatSync(file,{throwIfNoEntry:false})
+  if(old&&!old.isFile())throw Error('Expected a regular file: '+file)
+  if(old)fs.accessSync(file,fs.constants.W_OK)
+  try{
+    fs.writeFileSync(temp,value,{flag:'wx',mode:0o600,flush:true})
+    if(old&&process.platform!=='win32')fs.chmodSync(temp,old.mode&0o777)
+    if(fs.statSync(temp).size!==Buffer.byteLength(value))throw Error('Incomplete save: '+file)
+    const committed=beforeCommit?.()
+    fs.renameSync(temp,file)
+    if(typeof committed==='function')committed()
+  }finally{fs.rmSync(temp,{force:true})}
+}
 export function save(file:string,value:string,append=false){
   fs.mkdirSync(path.dirname(file),{recursive:true})
-  fs.writeFileSync(file,value,{flag:append?'a':'w',mode:0o600})
+  if(append)fs.writeFileSync(file,value,{flag:'a',mode:0o600})
+  else atomicWrite(file,value)
 }
 // Keep the last good backup intact. Never replace a damaged file with unvalidated JSON.
 export function readConfig(file:string,optional=true,validate:(data:any)=>boolean=()=>true){

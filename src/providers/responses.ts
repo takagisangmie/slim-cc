@@ -46,6 +46,7 @@ export function responsesRequest(body:any,maxTokens?:number,level?:string){
   }
 }
 function finishResponse(r:any){
+  if(/^content_filter(?:ed)?$/i.test(r?.incomplete_details?.reason)||r?.output?.some((item:any)=>item.content?.some((b:any)=>b.type==='refusal')))throw Error('content_filter')
   if(!r||r.error||noReplay(r.incomplete_details?.reason))throw failure(r||{error:{type:'empty_response'}})
   const limited=r.status==='incomplete'&&(r.incomplete_details?.reason==='max_output_tokens'||!r.incomplete_details?.reason)
   const content:any[]=[]

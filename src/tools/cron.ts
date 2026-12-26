@@ -93,9 +93,10 @@ export class Scheduler {
     const delay=Math.min(0x7fffffff,Math.max(10,job.nextFireAt-Date.now()))
     const timer=setTimeout(()=>{
       this.timers.delete(job.id)
+      if(Date.now()<job.nextFireAt){this.arm(job);return}
       this.onFire?.(job)
       if(job.recurring){
-        job.nextFireAt=nextCronTime(job.cron,Date.now())
+        job.nextFireAt=job.intervalMs?Date.now()+job.intervalMs:nextCronTime(job.cron,Date.now())
         if(job.durable)this.saveDurable(this.list().filter(j=>j.durable))
         this.arm(job)
       }else{
@@ -106,18 +107,18 @@ export class Scheduler {
     this.timers.set(job.id,timer)
   }
   create(i:any){
-    const nextFireAt=nextCronTime(i.cron)
+    const nextFireAt=i.intervalMs?Date.now()+i.intervalMs:nextCronTime(i.cron)
     const recurring=i.recurring!==false
     const durable=!!i.durable
     const id=randomUUID().slice(0,8)
-    const job={id,cron:i.cron,humanSchedule:i.cron,prompt:i.prompt,recurring,durable,nextFireAt}
+    const job={id,cron:i.cron,humanSchedule:i.cron,prompt:i.prompt,recurring,durable,nextFireAt,intervalMs:i.intervalMs}
     if(durable){
       const all=this.loadDurable().filter((j:any)=>j.id!==id)
       all.push(job)
       this.saveDurable(all)
     }else this.jobs.set(id,job)
     this.arm(job)
-    return {id,humanSchedule:job.humanSchedule,recurring,durable,nextFireAt}
+    return {id,cron:i.cron,humanSchedule:job.humanSchedule,recurring,durable,nextFireAt}
   }
   list(){
     const all=[...this.jobs.values(),...this.loadDurable()]
@@ -136,11 +137,12 @@ export class Scheduler {
     return {id}
   }
   scheduleWakeup(i:any){
+    const outsideLoop=![...this.jobs.values()].some(job=>job.prompt===i.prompt)
     if(i.stop){
       const cancelledWakeups=this.wakeups.size
       for(const t of this.wakeups.values())clearTimeout(t)
       this.wakeups.clear()
-      return {scheduledFor:Date.now(),clampedDelaySeconds:0,wasClamped:false,stopped:true,cancelledWakeups}
+      return {scheduledFor:Date.now(),clampedDelaySeconds:0,wasClamped:false,stopped:true,cancelledWakeups,outsideLoop}
     }
     const raw=Number(i.delaySeconds??60)
     const clampedDelaySeconds=Math.max(1,Math.min(86400,Number.isFinite(raw)?Math.round(raw):60))
@@ -155,7 +157,7 @@ export class Scheduler {
       timer.unref?.()
       this.wakeups.set(id,timer)
     }
-    return {scheduledFor,clampedDelaySeconds,wasClamped}
+    return {scheduledFor,clampedDelaySeconds,wasClamped,outsideLoop}
   }
   close(){
     for(const t of this.timers.values())clearTimeout(t)

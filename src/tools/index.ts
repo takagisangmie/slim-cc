@@ -113,7 +113,7 @@ export class Tools {
     switch(name){
       case 'Read':case 'Edit':case 'Write':return fileTool(s,name,i)
       case 'NotebookEdit':return notebookEdit(s,i)
-      case 'Glob':case 'Grep':return search(s.cwd,name,i)
+      case 'Glob':case 'Grep':return search(s.cwd,name,i,{canRead:ctx.canRead,signal:ctx.searchSignal})
       case 'Bash':case 'PowerShell':
         if(o.sandbox?.enabled){
           if(name!=='PowerShell'||typeof o.mxcRunner!=='function')throw Error('Sandbox runner unavailable')

@@ -90,8 +90,11 @@ export class MCP {
     if(buffer)frame(buffer)
     return result
   }
+  subscription?:AbortController
   async subscribe(){
-    const signal=this.controller.signal
+    this.subscription?.abort()
+    this.subscription=new AbortController()
+    const signal=AbortSignal.any([this.controller.signal,this.subscription.signal])
     try{
       const response=await fetch(this.config.url,{headers:{...this.headers(),accept:'text/event-stream','MCP-Protocol-Version':'2025-03-26'},
         signal,redirect:'error'})
@@ -112,7 +115,12 @@ export class MCP {
       const headers:any={'content-type':'application/json',accept:'application/json, text/event-stream',...this.headers()}
       if(method!=='initialize')headers['MCP-Protocol-Version']='2025-03-26'
       const response=await fetch(this.config.url,{method:'POST',headers,body:msg,redirect:'error',signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(30000)])})
-      if(!response.ok){void response.body?.cancel().catch(()=>{});throw Error('MCP HTTP '+response.status)}
+      const html=response.headers.get('content-type')?.includes('text/html')
+      if(!response.ok||html){
+        if(response.status===404||response.status===410){this.connected=false;this.session=''}
+        void response.body?.cancel().catch(()=>{})
+        throw Error('MCP HTTP '+response.status+'. Check the server URL and API key.')
+      }
       this.session=response.headers.get('Mcp-Session-Id')||this.session
       const sse=response.headers.get('content-type')?.includes('text/event-stream')
       if(notify){
@@ -152,7 +160,11 @@ export class MCP {
       })
       if(notify)return
     }
-    if(res?.error||res?.id!==id)throw Error(res?.error?.message||'Invalid MCP response')
+    if(res?.error||res?.id!==id){
+      const reason=String(res?.error?.message||'Invalid MCP response')
+      if(/expired|invalid session/i.test(reason)){this.connected=false;this.session=''}
+      throw Error(/<html|<!doctype/i.test(reason)?'MCP error. Check the server URL and API key.':reason)
+    }
     return res.result
   }
   async list(server=this.server,options:{asApp?:boolean}={}){
@@ -184,7 +196,7 @@ export class MCP {
   }
   async initialize(){
     const server=this.server
-    const init=await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:this.config.disableDirectMcpSkills?{}:{extensions:{[extension]:{}}},clientInfo:{name:'slim-cc',version:'2.1.353-slim.4'}})
+    const init=await this.rpc('initialize',{protocolVersion:'2025-03-26',capabilities:this.config.disableDirectMcpSkills?{}:{extensions:{[extension]:{}}},clientInfo:{name:'slim-cc',version:'2.1.358-slim.1'}})
     this.capabilities=init?.capabilities||{}
     await this.rpc('notifications/initialized',{},true)
     const tools:Schema[]=[],appTools:Schema[]=[]

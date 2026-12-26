@@ -50,7 +50,7 @@ const tail=(body:any)=>{
 }
 
 test('one copied executable, version and help on restricted PATH',()=>{
-  assert.equal(meta('--version'),'2.1.353-slim.4')
+  assert.equal(meta('--version'),'2.1.358-slim.1')
   assert.match(meta('--help'),/--permission-mode/)
   assert.match(meta('--help'),/--max-tokens N/)
   assert.match(meta('--help'),/--plugin-dir/)
@@ -299,7 +299,7 @@ test('bare executable REPL loads native files and rolls back starter instruction
 
 test('bare executable validates structured output and sends image tool results without logging base64',async t=>{
   const cwd=fs.mkdtempSync(path.join(temp,'image-'))
-  const data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6Ls0kAAAAASUVORK5CYII='
+  const data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='
   fs.writeFileSync(path.join(cwd,'image.png'),Buffer.from(data,'base64'))
   const o=await mock(t,message(read('image.png')),message(say('{"ok":true}'))),events:any[]=[]
   const result=await runBinary(bin,cwd,environment(o),'inspect',
@@ -350,7 +350,7 @@ test('bare executable supports new v9 REPL commands, plugin CLI, mcp serve and p
   const mcpSrv=spawnSync(bin,['mcp','serve'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000,
     input:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})+'\n'+JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})+'\n'})
   assert.equal(mcpSrv.status,0,mcpSrv.stderr)
-  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.353-slim\.4"\}/)
+  assert.match(mcpSrv.stdout,/"serverInfo":\{"name":"slim-cc","version":"2\.1\.358-slim\.1"\}/)
   assert.match(mcpSrv.stdout,/"tools":\[/)
 
   const dry=spawnSync(bin,['purge','--dry-run'],{cwd,env:bareEnv(cwd),encoding:'utf8',windowsHide:true,timeout:10000})

@@ -138,15 +138,26 @@ export function worktree(cwd:string,options:any={}){
   verify()
   if(fs.existsSync(dest))throw Error('Worktree already exists')
   const binary=options.gitCommand||executable('git')
-  const git=(...args:string[])=>options.gitCommand?options.gitCommand(...args):execFileSync(binary!,['-C',cwd,...args],{env:childEnv(),stdio:'pipe',windowsHide:true,encoding:'utf8'})
+  const git=(...args:string[])=>options.gitCommand?options.gitCommand(...args):execFileSync(binary!,['-C',cwd,...args],{env:childEnv(),stdio:'pipe',windowsHide:true,encoding:'utf8',timeout:60000})
   let repo=false
   if(binary){
     try{repo=git('rev-parse','--is-inside-work-tree').trim()==='true'}
-    catch{ /* No usable repository. Copy the current files instead. */ }
+    catch(e:any){
+      if(e.code==='ETIMEDOUT'||e.code==='EMFILE')repo=git('rev-parse','--is-inside-work-tree').trim()==='true'
+      else if(fs.existsSync(path.join(cwd,'.git')))throw Error('Cannot check repository at '+cwd+'. Check Git configuration and retry.')
+    }
   }
   function remove(){
     verify()
-    if(repo)git('worktree','remove','--force',dest)
+    if(repo){
+      for(let n=0;;n++){
+        try{git('worktree','remove','--force',dest);break}
+        catch(e:any){
+          if(n>=3||!/(?:lock|busy|temporarily unavailable)/i.test(String(e.stderr||e.message)))throw e
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50*2**n)
+        }
+      }
+    }
     else fs.rmSync(dest,{recursive:true,force:true,maxRetries:4})
   }
   if(repo){

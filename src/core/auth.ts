@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import {randomUUID} from 'node:crypto'
 import {canonical,readConfig} from './shared.ts'
 import {protectKey} from './guardrails.ts'
+import {modelName} from './models.ts'
 
 function authPath(cwd:string,global:boolean){
   const file=path.join(canonical(global?os.homedir():cwd),global?'.claude-clone':'.clone','auth.json')
@@ -50,7 +51,7 @@ export function resolveAuth(opts:any={},env=process.env){
   const baseURL=(opts.baseURL||envURL||project.baseURL||user.baseURL||(open?'https://api.openai.com':'https://api.anthropic.com')).replace(/\/+$/,'')
   const isDeep=endpoint(baseURL)?.hostname==='api.deepseek.com'
   const model=opts.model||envModel||(isDeep&&deep&&!env.OPENAI_BASE_URL?'deepseek-chat':undefined)||
-    project.model||user.model||(open?(isDeep?'deepseek-chat':'gpt-4o-mini'):'claude-sonnet-4-6')
+    project.model||user.model||(open?(isDeep?'deepseek-chat':'gpt-4o-mini'):modelName('sonnet',opts))
   protectKey(apiKey)
   return {provider,apiKey,model,baseURL,source}
 }

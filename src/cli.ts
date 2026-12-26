@@ -12,6 +12,7 @@ import {createProvider} from './providers/index.ts'
 import {Hooks} from './core/hooks.ts'
 import {settingsFor,configWarning} from './core/config.ts'
 import {panel,pasteDecoder,terminalInput} from './core/input.ts'
+import {promptAudit,snapshot} from './core/prompt-assembler.ts'
 import {Session,sessions,projectStateRoot} from './core/session.ts'
 import {command,display,inlineFiles,approval} from './core/repl.ts'
 import {interrupts} from './core/terminal.ts'
@@ -22,17 +23,18 @@ import {redact,protectKey,safeJSON} from './core/guardrails.ts'
 import {canonical,readConfig,save,tokens,outputLimit,effortLevel,positive} from './core/shared.ts'
 import {streamImage} from './tools/files.ts'
 import {agents,worktree} from './tools/tasks.ts'
+import {getCACertificates,setDefaultCACertificates} from 'node:tls'
 import {intervalToCron} from './tools/cron.ts'
 
-const version='2.1.353-slim.4'
-const builtinSkillNames=new Set(['review','code-review','security-review','simplify','verify','batch','debug'])
+const version='2.1.358-slim.1'
+const builtinSkillNames=new Set(['review','code-review','claude-api','security-review','simplify','verify','batch','debug'])
 const help=[
  'slim-cc '+version+' [flags] [prompt]',
  'auth login|status|logout [--global] | --provider anthropic|openai|responses --api-key KEY --base-url URL --model NAME',
  'skills | agents [--agents JSON|PATH] | --agent NAME | --worktree, -w [name] --effort low|medium|high|xhigh|max --json-schema JSON|PATH (-p)',
  'sessions list | purge [--dry-run] [--yes] [path] | plugin list|validate|init|install|enable|disable|uninstall [arg]',
  'doctor | mcp list|get|add|add-json|remove|reset-project-choices|serve',
- '--version --help -p --print --input-format text|stream-json --output-format text|json|stream-json',
+ '--version --help --init --init-only --maintenance -p --print --input-format text|stream-json --output-format text|json|stream-json',
  '--model NAME --fallback-model NAME --mode, --permission-mode '+modes.join('|')+' --dangerously-skip-permissions',
  '--tools LIST --allowedTools LIST --disallowedTools LIST --mcp-config JSON|PATH --strict-mcp-config',
  '--max-tokens N --context-window N --autocompact auto|N --max-turns N --max-budget-usd USD --add-dir PATH (repeatable)',
@@ -43,9 +45,9 @@ const help=[
  '--disable-slash-commands --include-hook-events --brief --restricted --safe-mode --bare -d, --debug [filter] --debug-file PATH',
  '-c, --continue -r, --resume [ID|NAME] --fork-session --session-id UUID -n, --name NAME --no-session-persistence --settings JSON|PATH',
  '/help /status /doctor /context /usage /cost /stats /model /effort /fast /permissions /mode /allowed-tools /autocompact /plan',
- '/login /config /theme /vim /debug /init /memory /diff /rewind [N] /clear /history /branches /resume /rename /fork /export /copy',
+ '/login /config /theme /vim /debug /init /memory /diff /rewind [N] /clear /new /goal /history /branches /resume /rename /fork /export /copy',
  '/add-dir /cd /mcp /hooks /agents /skills /plugin /reload-plugins /todos /tasks /loop /schedule /btw /compact /retry /exit /quit',
- '/review /code-review [--stack] /security-review /simplify /verify /batch /<skill-name> [args] @file !command'
+ '/review /code-review [--stack | --base BRANCH] /security-review /simplify /verify /batch /<skill-name> [args] @file !command'
 ].join('\n')
 const print=(v:any)=>console.log(typeof v==='string'?redact(v):safeJSON(v))
 const local=path.resolve('.clone','mcp.json')
@@ -189,7 +191,7 @@ function parse(argv:string[]){
       inline=arg.slice(eq+1)
       arg=arg.slice(0,eq)
     }
-    if(arg==='--stack'&&words[0]==='/code-review'){words.push(arg);continue}
+    if((arg==='--stack'||arg==='--base')&&words[0]==='/code-review'){words.push(inline===undefined?arg:arg+'='+inline);continue}
     if(arg==='-p'||arg==='--print'){opts.print=true;continue}
     if(arg==='-c'){opts.continue=true;continue}
     if(arg==='-r'){
@@ -208,7 +210,7 @@ function parse(argv:string[]){
       continue
     }
     const key=arg.slice(2).replace(/-([a-z])/g,(_,x)=>x.toUpperCase())
-    if(['global','continue','forkSession','noSessionPersistence','strictMcpConfig','bare','verbose','disableSlashCommands','includeHookEvents','allowDangerouslySkipPermissions','replayUserMessages','includePartialMessages','forwardSubagentText','brief','restricted','safeMode'].includes(key)){
+    if(['init','initOnly','maintenance','global','continue','forkSession','noSessionPersistence','strictMcpConfig','bare','verbose','disableSlashCommands','includeHookEvents','allowDangerouslySkipPermissions','replayUserMessages','includePartialMessages','forwardSubagentText','brief','restricted','safeMode'].includes(key)){
       opts[key]=true;continue
     }
     if(key==='dangerouslySkipPermissions'){opts.mode='bypassPermissions';continue}
@@ -314,6 +316,7 @@ function runPurge(args:string[]){
   return print({target:dir,exists:true,entries:files.length,removed:true})
 }
 async function main(args:string[]){
+  if(process.env.CLAUDE_CODE_CERT_STORE==='system')setDefaultCACertificates(getCACertificates('system'))
   const warning=configWarning()
   if(warning)console.error('Warning: '+warning)
   if(args[0]==='sessions'&&args[1]==='list')return print(sessions(process.cwd()))
@@ -353,6 +356,7 @@ async function main(args:string[]){
     return print(status(resolved))
   }
   o.auth=resolveAuth(o)
+  if(!o.print&&prompt==='doctor prompt-audit')return print(promptAudit(snapshot(new Session({cwd,noSessionPersistence:true}),o)))
   if(!o.print&&prompt==='doctor')return print(doctorInfo(o,cwd))
   const stream=o.outputFormat==='stream-json'
   if(stream)o.emit=print
@@ -365,6 +369,11 @@ async function main(args:string[]){
   let loop:Loop|undefined
   try{
     loop=new Loop(o)
+    loop.session.attach()
+    if(o.init||o.initOnly||o.maintenance)await loop.hook('Setup',{trigger:o.maintenance?'maintenance':'init'})
+    if(o.initOnly)return
+    for(const notice of [...loop.o.snapshot.warnings,...(o.warnings||[]).filter((x:string)=>!x.startsWith('CLAUDE_CONFIG_DIR'))])
+      console.error('Warning: '+redact(notice))
     if(workspace){
       if(!stream&&o.outputFormat==='text')console.error(redact('Worktree: '+workspace.path+' ('+workspace.backend+')'))
       await loop.hook('WorktreeCreate',{worktree_path:workspace.path,backend:workspace.backend})
@@ -395,18 +404,26 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
   let interrupt=cancel
   const onInterrupt=()=>interrupt()
   process.on('SIGINT',onInterrupt)
+  if(o.print)process.on('SIGTERM',cancel)
   async function run(p:string,attachments?:any[],blocks:any[]=[]){
     const now=Date.now(),before=loop.turns
     let result='',is_error=false
     ui?.reset()
     busy=new AbortController()
     try{
-      const images=blocks.filter(b=>b?.type==='image'&&b.source?.type==='base64').map(streamImage)
+      const images=[]
+      for(const b of blocks.filter(b=>b?.type==='image'&&b.source?.type==='base64')){
+        try{images.push(streamImage(b))}
+        catch(e:any){
+          if(!/Damaged PNG/.test(e.message))throw e
+          p+='\n[Skipped damaged PNG]'
+        }
+      }
       if(o.inputFormat==='text')p=await inlineFiles(loop,p,images,attachments??=[])
       result=await loop.turn(p,busy.signal,attachments,images)
     }catch(e:any){
       ui?.interrupted()
-      result=busy?.signal.aborted?'Interrupted':e.message
+      result=busy?.signal.aborted?loop.interruptedReply||'Interrupted':e.message
       is_error=true
       if(o.print||e.message==='max_tokens_truncated')process.exitCode=1
     }finally{busy=undefined;ui?.ready()}
@@ -443,6 +460,7 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
           if(r.subtype==='add_dir'&&r.dir)await loop.addDirectory(r.dir)
           print({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{session_id:s.id,model:loop.provider.model}}})
         }else if(frame.type==='user'){
+          loop.searchController?.abort()
           if(o.replayUserMessages)print(frame)
           const value=frame.message?.content??frame.content
           const blocks=Array.isArray(value)?value:[]
@@ -474,7 +492,14 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
       const variable=o.auth.provider==='anthropic'?'ANTHROPIC_API_KEY':'OPENAI_API_KEY'
       console.log('No API key configured. Set '+variable+' before launch, or use /login KEY for this project. Use /config to check settings.')
     }
-    const terminal=tty?terminalInput(s.cwd,menu.names,onInterrupt):undefined
+    const terminal=tty?terminalInput(s.cwd,menu.names,onInterrupt,process.stdin,process.stdout,step=>{
+      if(!step){loop.stopAgents();return 'Stopping active and queued agents'}
+      const levels=['low','medium','high','xhigh','max']
+      const level=levels[Math.max(0,Math.min(4,levels.indexOf(loop.o.effort||'medium')+step))]
+      loop.o.effort=loop.hooks.effort=level
+      return 'Effort '+level
+    }):undefined
+    if(terminal)loop.o.onScheduled=(job:any)=>terminal.scheduled('Scheduled reminder: '+job.prompt)
     const rl=terminal?undefined:createInterface({input:process.stdin,terminal:false,crlfDelay:Infinity})
     const lines=rl?.[Symbol.asyncIterator]()
     const closing=new AbortController()
@@ -509,7 +534,10 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
         let entry
         keys.prompt()
         const label=redact('['+loop.o.mode+' | '+loop.provider.model+'] > ')
-        try{entry=initial||await question(label,true);initial=''}catch{break}
+        try{
+          const job=!initial&&s.ownsTimers()&&loop.scheduledQueue.shift()
+          entry=initial||(job?'Scheduled reminder: '+job.prompt:await question(label,true));initial=''
+        }catch{break}
         keys.busy()
         const [cmd,v]=entry.split(/\s+/)
         try{
@@ -518,7 +546,15 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
           if(entry.startsWith('!')&&entry.includes('\n')){await run(entry);continue}
           if(cmd==='/help'){print(menu.help);continue}
           if(cmd==='/exit'||cmd==='/quit')break
-          else if(cmd==='/status')print({session:s.id,turns:loop.turns,cwd:s.cwd,mode:loop.o.mode,model:loop.provider.model})
+          else if(cmd==='/status')print({session:s.id,turns:loop.turns,cwd:s.cwd,mode:loop.o.mode,model:loop.provider.model,
+            goal:s.goal,warnings:[...loop.o.snapshot.warnings,...(o.warnings||[]),s.saveWarning].filter(Boolean)})
+          else if(cmd==='/doctor'&&v==='prompt-audit')print(promptAudit(loop.o.snapshot))
+          else if(cmd==='/goal'){
+            const goal=entry.slice(5).trim()
+            if(!goal)print({goal:s.goal||null})
+            else if(['clear','stop','off'].includes(goal)){s.setGoal();print('Goal cleared')}
+            else{s.setGoal(goal);await run(goal)}
+          }
           else if(cmd==='/doctor')print(doctorInfo(o,s.cwd,loop))
           else if(cmd==='/usage')print(loop.billing)
           else if(cmd==='/context')print({messages:s.messages.length,estimated_tokens:tokens(s.messages),tools:loop.tools.pool().map(t=>t.name)})
@@ -535,6 +571,9 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
           else if(cmd==='/resume'){
             if(!v){print(sessions(s.cwd));continue}
             const next=new Session({cwd:s.cwd,resume:v,noSessionPersistence:!s.persistent})
+            s.detach()
+            loop.resetScheduled()
+            next.attach()
             loop.session=next
             loop.tools.s=next
             loop.hooks.session=next
@@ -558,7 +597,8 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
             const rest=parsed?body.slice(first.length).trim():body
             const spec=parsed??intervalToCron('10m')!
             if(!rest)throw Error('Use /loop [interval] <prompt>')
-            const task=loop.tools.scheduler.create({cron:spec.cron||'*/10 * * * *',prompt:rest,recurring:true,durable:false})
+            s.claim()
+            const task=loop.tools.scheduler.create({cron:spec.cron||'*/10 * * * *',prompt:rest,recurring:true,durable:false,intervalMs:spec.delayMs})
             print({scheduled:task.id,cron:task.cron,interval:spec.human,prompt:rest})
           }
           else if(cmd==='/login'||cmd==='/config'){
@@ -587,7 +627,11 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
             if(config.model!==prevModel)await loop.hook('PostModelSwitch',{from:prevModel,to:config.model})
             print(status(config))
           }
-          else if(cmd==='/permissions'||cmd==='/mode'){if(v)loop.setMode(v);print(loop.o.mode)}
+          else if(cmd==='/permissions'||cmd==='/mode'){
+            if(v)loop.setMode(v)
+            const p=loop.o.permissions
+            print(!v&&cmd==='/permissions'&&p?{mode:loop.o.mode,allow:p.allow||[],deny:p.deny||[],ask:p.ask||[]}:loop.o.mode)
+          }
           else if(cmd==='/plan'){loop.setMode('plan');print('plan (read-only). Use /permissions default or approve ExitPlanMode to exit.')}
           else if(await command(loop,entry,print))continue
           else if(cmd==='/retry'){const p=loop.requeue();if(p)await run(p);else print('No recent interrupted prompt')}
@@ -596,6 +640,6 @@ async function interact(loop:Loop,o:any,prompt:string,stream:boolean,cwd:string)
         }catch(e:any){print(e.message)}
       }
     }finally{close()}
-  }finally{process.off('SIGINT',onInterrupt)}
+  }finally{process.off('SIGINT',onInterrupt);process.off('SIGTERM',cancel)}
 }
 main(process.argv.slice(2)).catch(e=>{console.error(redact(e.message));process.exitCode=1})

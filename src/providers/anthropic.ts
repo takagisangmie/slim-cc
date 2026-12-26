@@ -24,6 +24,8 @@ export function toolBlock(block:any,limited:boolean,last=true){
   return {...block,input}
 }
 function finishMessage(msg:any){
+  if(/^(?:refusal|content_filter(?:ed)?)$/i.test(msg.stop_reason))throw Error('content_filter')
+  if(msg.stop_reason==='END_TURN')msg.stop_reason='end_turn'
   const limited=msg.stop_reason==='max_tokens'
   const blocks=msg.content??[]
   const content=blocks.map((b:any,i:number)=>b.type==='tool_use'?toolBlock(b,limited,i===blocks.length-1):b).filter(Boolean)
@@ -139,11 +141,23 @@ export class Anthropic {
     this.baseURL=(opts.baseURL||process.env.ANTHROPIC_BASE_URL||'https://api.anthropic.com').replace(/\/+$/,'')
     this.#key=opts.apiKey||process.env.ANTHROPIC_API_KEY||''
     protectKey(this.#key)
-    this.model=opts.model||process.env.ANTHROPIC_MODEL||'claude-sonnet-4-6'
+    this.model=opts.model||process.env.ANTHROPIC_MODEL||'claude-sonnet-5-6'
   }
   async send(body:any,ctx:any={}){
     if(!this.#key)throw Error('Missing ANTHROPIC_API_KEY')
     const request=cachedBody(body)
+    // Only import recognized model options. Credentials, tools, model and cache
+    // boundaries always come from the configured session.
+    if(process.env.CLAUDE_CODE_EXTRA_BODY){
+      let extra
+      try{extra=JSON.parse(process.env.CLAUDE_CODE_EXTRA_BODY)}catch{throw Error('Invalid CLAUDE_CODE_EXTRA_BODY JSON')}
+      if(extra?.thinking){
+        if((ctx.model||this.model)==='claude-sonnet-5-6'&&['disabled','between_tools'].includes(extra.thinking.type))
+          throw Error('Sonnet 5.6 does not accept this thinking setting. Remove it from CLAUDE_CODE_EXTRA_BODY or select an older compatible model.')
+        request.thinking=extra.thinking
+      }
+      if(typeof extra?.inference_geo==='string')request.inference_geo=extra.inference_geo
+    }
     const effort=effortLevel(body.output_config?.effort??this.options.effort)
     if(effort)request.output_config={...body.output_config,effort}
     request.max_tokens=outputLimit(body.max_tokens===undefined?this.options.maxTokens:body.max_tokens)

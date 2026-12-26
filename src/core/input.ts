@@ -32,7 +32,8 @@ const commands={
   loop:'[interval] <prompt> Schedule recurring prompt or immediate loop turn',
   schedule:'[list|delete <id>] Inspect or cancel scheduled cron tasks',
   btw:'<question> Ask an ephemeral side question without mutating history',
-  'code-review':'[--stack] Review local changes or group a stack by branch',
+  'code-review':'[--base <branch> | --stack] Review current branch changes or a stack',
+  'claude-api':'Review API migration to Claude 5.6',new:'Start a fresh conversation',goal:'[text|clear] Show, start or stop a goal (8000 characters)',
   review:'[target] Built-in skill: thorough code review',
   'security-review':'[target] Built-in skill: security audit',
   simplify:'[target] Built-in skill: simplify and clean up changes',
@@ -46,6 +47,7 @@ export function panel(skills:Map<string,any>){
   const help=[...Object.entries(commands).map(([key,v])=>'/'+key+'  '+v),
     ...[...skills.keys()].filter(k=>!Object.hasOwn(commands,k)).map(k=>'/'+k+' [args]  Custom skill'),
     '↑/↓ history and draft • Tab completes /commands and @files • Enter sends pasted text',
+    'Shift+↑/↓ or Ctrl+X then =/- changes effort • Ctrl+X Ctrl+K stops agents',
     'Ctrl+X then D denies a pending tool and continues • Ctrl+C interrupts, twice when idle exits • !command runs locally • say /text sends literal text'].join('\n')
   function suggest(cmd:string){
     function distance(name:string){
@@ -114,14 +116,15 @@ export function pasteDecoder(keys:(s:string)=>void,insert:(s:string)=>void){
 // Some Windows hosts consume bracketed paste markers before libuv sees them.
 // Wait briefly for split CRLF or more lines. Only a real console gets this
 // fallback. Pipes must keep their existing per-line protocol.
-export function consoleKeys(keys:(s:string)=>void,insert:(s:string)=>void){
+export function consoleKeys(keys:(s:string)=>void,insert:(s:string)=>void,queued=()=>false){
   let pending='',timer:ReturnType<typeof setTimeout>|undefined
   function flush(){
     clearTimeout(timer)
     const value=pending
     pending=''
     const normalized=value.replace(/\r\n?/g,'\n')
-    if(/\n[\s\S]/.test(normalized))insert(normalized)
+    if(queued()&&/^\/(?:clear|new)[ \t]*\n\S[^\n]*\n$/.test(normalized))keys(normalized.replaceAll('\n','\r'))
+    else if(/\n[\s\S]/.test(normalized))insert(normalized)
     else if(value)keys(value.replace(/\r\n/g,'\r'))
   }
   function feed(chunk:string){
@@ -138,7 +141,7 @@ export function consoleKeys(keys:(s:string)=>void,insert:(s:string)=>void){
   return {feed,flush,close(){clearTimeout(timer);pending=''}}
 }
 
-export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input:any=process.stdin,output:any=process.stdout){
+export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input:any=process.stdin,output:any=process.stdout,shortcut?:(step:number)=>string){
   const raw=new PassThrough(),dummy=new PassThrough()
   // The legacy wrapper disables editing on TERM=dumb, including real ConPTY.
   const rl=createInterface({input:dummy,output,terminal:true,historySize:200})
@@ -166,6 +169,17 @@ export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input
   emitKeypressEvents(raw)
   raw.on('keypress',(str,key)=>{
     if(!key||closed)return
+    if(shortcut&&!approval){
+      if(key.ctrl&&key.name==='x'){chord=true;return}
+      const step=chord&&key.ctrl&&key.name==='k'?0:chord&&str==='='||key.shift&&key.name==='up'?1:
+        chord&&str==='-'||key.shift&&key.name==='down'?-1:undefined
+      chord=false
+      if(step!==undefined){
+        output.write('\r\n'+shortcut(step)+'\r\n')
+        if(pending)replace(rl.line,rl.cursor)
+        return
+      }
+    }
     if(approval&&pending){
       if(key.ctrl&&key.name==='x'){chord=true;return}
       const deny=chord&&key.name==='d'&&!key.ctrl&&!key.meta
@@ -200,7 +214,7 @@ export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input
     replace(rl.line.slice(0,rl.cursor)+v+rl.line.slice(rl.cursor),rl.cursor+v.length)
   }
   const keys=(v:string)=>{raw.write(v)}
-  const burst=process.platform==='win32'&&input===process.stdin&&isatty(0)?consoleKeys(keys,insert):undefined
+  const burst=process.platform==='win32'&&input===process.stdin&&isatty(0)?consoleKeys(keys,insert,()=>!pending&&!rl.line):undefined
   const feed=pasteDecoder(burst?.feed??keys,v=>{burst?.flush();insert(v)})
   const wasRaw=!!input.isRaw
   function close(){
@@ -241,5 +255,11 @@ export function terminalInput(cwd:string,names:string[],interrupt:()=>void,input
       rl.setPrompt(review?label+'[Ctrl+X D] deny and continue ':label);rl.prompt(true)
     })
   }
-  return {question,close,refresh:()=>rl.prompt(true)}
+  function scheduled(value:string){
+    if(closed||!remember||!pending||rl.line||queued.length)return false
+    output.write('\r\n')
+    pending(value)
+    return true
+  }
+  return {scheduled,question,close,refresh:()=>rl.prompt(true)}
 }

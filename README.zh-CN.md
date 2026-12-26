@@ -2,10 +2,10 @@
 
 [英文](README.md) | [简体中文](README.zh-CN.md)
 
-**`slim-cc`（`2.1.353-slim.4`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.353`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
+**`slim-cc`（`2.1.358-slim.1`）** 是一款零遥测、无需额外安装运行时、支持直接配置 API 密钥的跨平台单文件编码命令行工具，对齐上游 **`2.1.358`**，原生支持 **Windows x64**、**macOS（Apple Silicon / Intel）** 与 **Linux（x64 / ARM64）**。
 
 > 隶属 `slim-*` 洁净室精简编码代理家族
-> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.353-slim.4` · Node 24 单文件 · 零遥测 · Agent Teams · 插件 · Cron · LSP · 技能 · 钩子 · 工作树）
+> - **[`takagisangmie/slim-cc`](https://github.com/takagisangmie/slim-cc)**（`2.1.358-slim.1` · Node 24 单文件 · 零遥测 · Agent Teams · 插件 · Cron · LSP · 技能 · 钩子 · 工作树）
 > - **[`takagisangmie/slim-agy`](https://github.com/takagisangmie/slim-agy)**（`1.5.32-slim.6` · Go + Windows 内嵌 Python 3.13.3/`rg` · 零遥测 · Cascade · Swarm · `update_steps` · ACP）
 > - **[`takagisangmie/slim-cdx`](https://github.com/takagisangmie/slim-cdx)**（`0.178.0-slim.5` · Go + Windows 内嵌 `rg` · 零遥测 · 42× 精简 · Responses/Chat/Messages · `apply_patch`）
 
@@ -22,7 +22,7 @@
   - **Linux / macOS**：`Bash` 工具直接使用 `/bin/bash`（回退 `/bin/sh`）并通过进程组 `-pid` 回收子进程。`PowerShell` 工具需宿主机安装 `pwsh`。
   - **Windows**：`PowerShell` 工具按 `pwsh` → 系统自带 Windows PowerShell 5.1（UTF-8）→ `cmd.exe` 自动回退。`Bash` 工具需兼容的 Git Bash。
   - 无 Git 时工作树隔离自动回退为过滤后的目录副本（`dircopy`）。
-- **代理引擎（对齐 `2.1.353`）**
+- **代理引擎（对齐 `2.1.358`）**
   - **代理技能**：从 `.claude/skills/*/SKILL.md`、`~/.claude/skills/*/SKILL.md` 与 `.claude/commands/*.md` 渐进式发现，支持 `Skill` 工具与 `/<skill>` 按需加载，自动展开 `${CLAUDE_SKILL_DIR}` 和 `$ARGUMENTS`。
   - **文件化自定义子代理**：支持 `.claude/agents/*.md`、`~/.claude/agents/*.md` 与 `--agents JSON`，支持 `tools`、`model`、`effort`、`isolation: "worktree"`、`background: true` 及独立 `autoCompactWindow`。
   - **Agent Teams 多代理协作**：支持 `TeamCreate`、`TeamDelete`、`ListAgents`、持久化后台队友（`Agent` 传入 `name` + `team_name`）、JSONL 收件箱通信（`SendMessage` 单发给队友/`team-lead` 或 `*` 广播）、`TeammateIdle` 钩子、`--teammate-mode` 及通过 `TaskStop` 停止队友。
@@ -55,15 +55,24 @@
 - 输入 `/copy` 复制最近一次回复，输入 `/copy 2` 复制倒数第二次回复。Windows 版向 `clip.exe` 发送 UTF-16LE 文本，避免代码页 936 下的中文乱码。若系统提供 Windows PowerShell，还会检查并移除 `clip.exe` 留在开头的额外编码标记。
 - 用 `/mode plan` 进入只读模式，用 `/permissions default` 切回默认模式。按 Ctrl+C 可中断运行中的命令或回复。空闲时连按两次 Ctrl+C 或输入 `/exit` 即可退出。
 
-### 2.1.353-slim.4 本地工作流
+### 2.1.358-slim.1 本地更新
 
-通过 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 发出的每个模型请求都会向所配置的模型端点发送 `X-Claude-Code-Session-Id` 请求头。Command Code 等网关可据此将连续对话、工具调用、重试、压缩摘要、`/btw` 提问和子代理请求归入同一会话。请求头的值与 `/status` 显示的会话 ID 一致。`--continue` 和 `--resume` 沿用原 ID。新建对话、执行 `/fork` 或 `/clear` 会生成新 ID。开启会话持久化后，仍可用原 ID 恢复清空前的对话。
+- Anthropic 协议下，`sonnet` 和 `opus` 默认选用 Claude 5.6，推理强度默认为中等。旧网关可直接指定模型编号，或设置 `ANTHROPIC_DEFAULT_SONNET_MODEL` 和 `ANTHROPIC_DEFAULT_OPUS_MODEL`。技能可以单轮选用许可列表中的 5.5 模型。使用 `/claude-api` 查看迁移建议。
+- 按 Shift+上或下方向键，或先按 Ctrl+X 再按 = 或 - 调整推理强度。按 Ctrl+X 再按 Ctrl+K 停止运行和排队中的代理。`/goal` 接受最多 8,000 个字符，`/goal clear` 可清除目标。`/code-review --base main` 审查从共同祖先到当前分支最新提交的改动。
+- `/doctor prompt-audit` 检查指令和已保存的记忆中可能影响表达质量的写作要求。记忆文件超过 200 行或 25,000 个 UTF-8 字节时，启动提示和 `/status` 会报告截断。多个终端打开同一会话时会提示实时内容互不可见，由最近写入的终端负责定时提醒。
+- `mcp_tool` 钩子在断线或会话失效后最多重试一次。请使用可重复调用的钩子工具。要求必须取得裁决时，设置 `"onFailure":"block"`。普通 MCP 写操作不会自动重放。`--init-only` 可单独运行本地初始化钩子。
+- 损坏图片会尽量单独剔除。不支持图片的模型会收到一次纯文本重试。结构化回答被过滤时明确报错。Windows 长命令通过标准输入传递，中断搜索会标记部分结果，保存失败时保留原文件。
+- [上游对照记录](UPSTREAM-358.md) 列明了 2.1.354 至 2.1.358 的同步范围，包括 Windows Git Bash 隐式删除路径检查。本地版本排除云端账号、远程执行、托管连接器、遥测、官方安装器和图形客户端相关变动。
+
+### 2.1.358-slim.1 本地工作流
+
+通过 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 发出的每个模型请求都会向所配置的模型端点发送 `X-Claude-Code-Session-Id` 请求头。Command Code 等网关可据此将连续对话、工具调用、重试、压缩摘要、`/btw` 提问和子代理请求归入同一会话。请求头的值与 `/status` 显示的会话 ID 一致。`--continue` 和 `--resume` 沿用原 ID。新建对话、执行 `/fork`、`/new` 或 `/clear` 会生成新 ID。开启会话持久化后，仍可用原 ID 恢复清空前的对话。
 
 - `/diff` 按仓库展示差异，检查当前目录、直属子仓库及 `--add-dir`、`/add-dir` 添加的目录。可查看已暂存和未暂存的补丁及未跟踪文件清单。没有 Git 时仍可查看会话检查点。
 - 在最上层分支运行 `/code-review --stack`。客户端沿第一父提交链查找本地分支，优先使用已有的默认分支引用作基线，按分支组织审查。Git 查询在本机完成，补丁交给已配置的模型，不会向拉取请求发布评论。
 - 在 `permissions.deny` 或 `permissions.ask` 中指定具名参数，例如 `mcp__github__create_pull_request(repo:acme*)`。模式匹配完整参数值，`*` 可跨越斜杠，`?` 匹配单个字符。拒绝规则优先。审批时按 **Ctrl+X，再按 D** 可拒绝当前操作并让模型继续。
 - 用 `skills` 或 `/skills` 查看已配置的 MCP 服务器通过技能扩展提供的技能，通过 `/docs:howto report.md` 或 `Skill` 工具调用。客户端按需获取正文，并依据服务器提供的文件清单校验入口文件。模型看不到仅供应用使用的工具。请只使用受信任服务器的技能。
-- 使用 `-p --output-format json` 时，尚未读取结果的后台命令或子代理可触发后续轮次。`result` 保留最后一次回复。如有先前的回复，`earlier_results` 按时间顺序列出这些字符串。默认等待后台任务 600,000 毫秒，可通过 `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` 调整。
+- 使用 `-p --output-format json` 时，尚未读取结果的后台命令或子代理可触发后续轮次。`result` 保留最后一次回复。如有先前的回复，`earlier_results` 按时间顺序列出这些字符串。待唤醒计时器到期后，默认等待后台任务 600,000 毫秒，可通过 `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` 调整。
 - `doctor` 和 `/doctor` 会报告沙箱生效状态、类 Unix 环境中的 Windows 路径及托管策略覆盖。无效的托管沙箱值会被忽略。没有系统策略文件时，可用 `CLAUDE_CODE_MANAGED_SETTINGS_PATH` 指定本地测试策略文件。`CLAUDE_CONFIG_DIR` 以字面量波浪号开头时会在启动时告警。目录已移动或被替换时，请先用 `/cd` 选定工作目录再启动子代理。
 
 ### 终端与会话操作
@@ -87,9 +96,9 @@ Grep 默认以 `files_with_matches` 返回文件名。可用 `output_mode` 选�
 - 使用 `--effort low|medium|high|max` 或 `CLAUDE_EFFORT` 指定推理强度，未设置时省略该字段。可运行 `slim-cc -p --effort high --json-schema result.json "总结测试结果"`，也可直接传入 JSON。首次校验失败会要求模型纠正一次，再次失败则以非零状态退出。JSON 输出含 `structured_output`。内置校验器支持对象、数组、基础类型、常用范围约束、正则、枚举、组合条件和本地引用，不支持的关键字会明确报错。
 - 交互终端为工具进度和差异着色，设置 `NO_COLOR` 即可关闭。管道与 JSON 输出自动禁用颜色。按 Ctrl+C 可中断当前请求或前台命令，空闲提示符下连按两次 Ctrl+C 或输入 `/exit` 退出。
 
-## 2.1.353-slim.4 的上下文、输出上限与提示词缓存
+## 2.1.358-slim.1 的上下文、输出上限与提示词缓存
 
-两种协议默认配置 **500,000 词元上下文窗口**（支持 `--context-window N` 或 `CLAUDE_CONTEXT_WINDOW` 覆盖）以及每轮最多输出 **131,072 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
+三种协议默认配置 **500,000 词元上下文窗口**（支持 `--context-window N` 或 `CLAUDE_CONTEXT_WINDOW` 覆盖）以及每轮最多输出 **131,072 个词元**。请在模型支持的范围内设置正整数。命令行参数 `--max-tokens 20000` 优先级最高，其次是环境变量 `CLAUDE_MAX_TOKENS`，最后是 `--settings` 配置中的 `maxTokens` 字段，例如 `{"maxTokens":20000}`。
 
 Anthropic、Chat Completions 和 Responses 默认允许 **10 分钟无有效响应**（`600000` 毫秒）。首个协议事件和此后的每个有效分片都受空闲超时保护。持续生成可以超过 10 分钟，注释和心跳帧不会重置计时。设置 `CLAUDE_HTTP_TIMEOUT_MS=900000` 可将空闲时间延长至 15 分钟，`--settings` 中显式指定的 `timeout` 优先。超时值须为 1 至 2,147,483,647 之间的整数，单位为毫秒，无效时沿用默认值。
 
@@ -101,7 +110,7 @@ Anthropic 请求最多设置三个临时缓存断点，分别放在固定系统�
 
 ## 代理功能
 
-- 同一会话的各级子代理共享 **64 个后台并发名额**，总内存不超过 4 GiB 时默认为 **32 个**。可把 `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` 设为正整数来调整上限。超限时会立即返回错误。子代理可用启动后台任务时取得的任务编号调用 `TaskStop`，停止自己启动的后台代理。
+- 同一会话的各级子代理共享 **64 个后台并发名额**，总内存不超过 4 GiB 时默认为 **32 个**。可把 `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` 设为正整数来调整上限。超出名额的后台代理按提交顺序排队。嵌套代理需要等待父代理释放名额时，以及常驻团队成员达到上限时，仍会报告容量限制。子代理可用启动后台任务时取得的任务编号调用 `TaskStop`，停止自己启动的后台代理。
 - 在技能文件头部设置 `context: fork`，技能会在独立对话中运行。`/技能名 参数` 和 `Skill` 工具都会返回子代理的最终答复。子代理继承父代理的权限限制。可用 `--add-dir 路径` 或 `permissions.additionalDirectories` 加入受信项目，从中发现技能与自定义代理。
 - MCP 逐项跳过格式错误的工具定义，并记录 `mcp_warning` 告警。通过标准输入输出、HTTP 响应流或服务端 SSE 通道接收的通知会记录为 `mcp_notification` 事件。下一次模型请求会将队列中的通知作为不受信任的数据加入上下文。在 HTTP 服务器配置中设置 `"subscribe": false` 可关闭单独的 GET 订阅。
 - 使用 `--input-format stream-json` 时，可在用户输入帧或其消息中传入 `"attachments":[{"type":"image","path":"preview.png"}]`。`UserPromptSubmit` 钩子会收到文件或图片的路径等元数据，不传入附件内容。
@@ -194,5 +203,5 @@ node --test tests/standalone.test.ts
 
 ## 版本规范与免责声明
 
-- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.353-slim.4` 对应上游 `2.1.353`）。
+- **版本规范**：采用 `<官方版本号>-slim.<修订号>`（例如 `2.1.358-slim.1` 对应上游 `2.1.358`）。
 - **免责声明**：本项目为面向研究与本地 API 密钥 使用的独立洁净室实现，**与 Anthropic 无任何关联、背书或赞助关系**，不包含任何商业产品的二进制、源码或专有提示词。源码采用 [MIT](LICENSE) 协议开源，第三方组件声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

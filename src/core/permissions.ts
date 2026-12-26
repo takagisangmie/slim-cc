@@ -1,6 +1,8 @@
 import path from 'node:path'
+import fs from 'node:fs'
+import {execFileSync} from 'node:child_process'
 import {analyzeShell,classify} from './guardrails.ts'
-import {inside} from './shared.ts'
+import {inside,canonical,childEnv,executable} from './shared.ts'
 import {target} from '../tools/files.ts'
 
 export const modes=['default','acceptEdits','plan','auto','dontAsk','bypassPermissions']
@@ -93,15 +95,64 @@ export function permission(name:string,input:any,o:any){
         return path.matchesGlob(id,glob)||id.includes(':')&&path.matchesGlob('mcp__'+id.replace(':','__'),glob)
       }
       const candidates=!allow&&name==='Bash'&&arg.includes('\n')?[arg,...arg.split('\n').map(line=>line.trim())]:[arg]
+      if(!allow&&name==='Bash'&&arg.includes('&&'))candidates.push(...arg.split('&&').map(part=>part.trim()))
       if(!allow&&arg!==raw&&name==='Bash')candidates.push(raw.slice(0,raw.indexOf('\n')).trim())
       return candidates.some(value=>glob.endsWith(':*')||(shell&&glob.endsWith(' *'))?
         value===glob.slice(0,-2)||value.startsWith(glob.slice(0,-2)+' '):
-        path.matchesGlob(value,glob)||file&&path.matchesGlob(path.relative(o.cwd,value),glob))
+        path.matchesGlob(value,glob)||file&&path.matchesGlob(path.relative(o.cwd,value).replaceAll('\\','/'),glob.replaceAll('\\','/').replace(/^\.\//,'')))
     })
   }
   if(match(p.alwaysDenyRules||p.deny))return deny('deny rule')
   if(match(p.alwaysAskRules||(typeof p.ask==='function'?undefined:p.ask)))return ask('ask rule')
+  if(shell&&sandbox?.enabled&&sandbox.filesystem?.ask?.length)
+    return ask('Sandbox file access requires approval: '+sandbox.filesystem.ask.join(', '))
+  if(mode==='auto'&&name==='Bash'&&(o.platform||process.platform)==='win32'){
+    // Resolve the implicit target only for an unambiguous, literal generated directory.
+    // No links, protected names, option-like globs, hidden files or extra shell syntax.
+    const dir=/^cd (?:\.\/)?(out|dist|build|target) && rm -(?:rf|fr) (?:-- )?\*$/.exec(arg)?.[1]
+    if(dir){
+      const root=path.join(o.cwd,dir)
+      try{
+        if(canonical(root)!==root||fs.lstatSync(root).isSymbolicLink())return ask('Verify linked removal target '+root)
+        const names=fs.readdirSync(root,{withFileTypes:true})
+        const git=executable('git')
+        let ignored=false
+        if(git&&fs.existsSync(path.join(o.cwd,'.git'))){
+          const check=(...args:string[])=>execFileSync(git,['--no-optional-locks','-c','core.fsmonitor=false',...args],
+            {cwd:o.cwd,env:childEnv(),windowsHide:true,stdio:'pipe',encoding:'utf8',timeout:2000})
+          try{
+            check('check-ignore','-q','--',dir+'/')
+            ignored=!check('ls-files','--',dir+'/').length
+          }catch{}
+        }
+        if((ignored||match(p.alwaysAllowRules||p.allow,true))&&names.length&&names.every(e=>e.isFile()&&!/^[.-]/.test(e.name)&&
+          permission('Edit',{file_path:path.join(root,e.name)},o).action==='allow'))
+          return decision('allow','Generated files under '+root)
+      }catch{}
+      return ask('Verify removal target '+root)
+    }
+  }
   if(guard.block)return ask(guard.category)
+  if(mode==='auto'&&name==='Bash'){
+    const read=/^cd ([\w.][\w.\/-]*) && cat ([\w.][\w.\/-]*)$/.exec(arg)
+    if(read){
+      const dir=canonical(path.resolve(o.cwd,read[1]))
+      if(!(o.roots||[o.cwd]).some((r:string)=>inside(r,dir)))return deny('outside working directories')
+      return permission('Read',{file_path:path.join(dir,read[2])},o)
+    }
+    const copy=/^cp ([\w.][\w.\/-]*) ([\w.][\w.\/-]*)$/.exec(arg)
+    if(copy){
+      const source=permission('Read',{file_path:copy[1]},o)
+      if(source.action!=='allow')return source
+      const dest=path.resolve(o.cwd,copy[2])
+      const writable=permission('Write',{file_path:dest},o)
+      if(writable.action!=='allow')return writable
+      if(fs.lstatSync(dest,{throwIfNoEntry:false}))return ask('Verify copy destination')
+      return writable
+    }
+    const file=/^sed -n '(?:\$|\d+|\/[\w .^*-]+\/)p' ([\w.][\w.\/-]*)$/.exec(arg)?.[1]
+    if(file)return permission('Read',{file_path:file},o)
+  }
   if(shell&&analyzeShell(arg).review)return ask('shell syntax requires review')
   if(match(p.alwaysAllowRules||p.allow,true))return decision('allow','allow rule')
   if(name==='ExitPlanMode')return ask('approve plan')

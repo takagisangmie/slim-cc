@@ -71,6 +71,7 @@ export function shellTimeout(input:any,env=process.env){
   return Math.min(limitsForShell.max,positive(input.timeout,limitsForShell.timeout))
 }
 export class Jobs {
+  ephemeral=new Set<string>()
   shells:ReturnType<typeof detectShells>
   constructor(shells=detectShells()){this.shells=shells}
   active=new Map<string,any>()
@@ -84,20 +85,31 @@ export class Jobs {
     // Console code pages can affect both Windows PowerShell and pwsh. Preserve
     // a failing native command's exit code without reviving a stale LASTEXITCODE
     // after a successful command. A trailing comment must not swallow the check.
+    // Source system initialization only for an explicit module command.
+    const init=!win&&kind==='bash'&&/^\s*(?:module|ml|spack)\s/.test(input.command)?
+      ['/etc/profile.d/modules.sh','/etc/profile.d/lmod.sh','/etc/profile.d/spack.sh'].filter(p=>fs.existsSync(p)&&fs.statSync(p).uid===0)
+        .map(p=>'source '+p+'\n').join(''):''
     const command=kind==='powershell'||kind==='pwsh'?
       (win?'[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false); ':'')+
-      input.command+'\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }':input.command
+      input.command+'\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }':init+input.command
     const args=kind==='bash'?['--noprofile','--norc','-c',command]:
       kind==='sh'?['-c',command]:
       kind==='cmd'?['/d','/s','/c',command]:['-NoLogo','-NoProfile','-NonInteractive','-Command',command]
-    const child=spawn(interpreter,args,
-      {cwd:s.cwd,env:childEnv(),windowsHide:true,detached:!win,stdio:['ignore','pipe','pipe']})
+    // Windows limits the escaped command line, including the executable path.
+    const long=win&&kind!=='cmd'&&interpreter.length+command.length+(command.match(/["\\]/g)?.length||0)>29000
+    const launch=long?(kind==='bash'?['--noprofile','--norc','-s']:
+      ['-NoLogo','-NoProfile','-NonInteractive','-Command',
+        '$src=[IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.Encoding]::UTF8).ReadToEnd(); & ([scriptblock]::Create($src))']):args
+    const child=spawn(interpreter,launch,
+      {cwd:s.cwd,env:childEnv(),windowsHide:true,detached:!win,stdio:[long?'pipe':'ignore','pipe','pipe']})
+    if(long){child.stdin!.on('error',()=>{});child.stdin!.end(command+'\n','utf8')}
     const file=path.join(s.dir,'tool-results',id+'.txt')
     const marker='\n[... middle truncated; full output saved to file ...]\n'
     const usable=Math.max(0,l.length-marker.length),headLimit=Math.floor(usable/2),tailLimit=usable-headLimit
-    let raw='',preview='',tail='',size=0,timedOut=false,spilled=false,problem:any,stopped=false
-    const formatPreview=()=>!spilled?raw:preview+marker+tail
-    const progress=()=>({task_id:id,status:'running',output:formatPreview(),truncated:spilled,...(spilled?{persistedOutputPath:file}:{})})
+    let raw='',preview='',tail='',size=0,timedOut=false,spilled=false,problem:any,stopped=false,spillFailed=false
+    const location=()=>spillFailed?{warning:'Output truncated. The complete log could not be saved.'}:spilled?{persistedOutputPath:file}:{}
+    const formatPreview=()=>!spilled?raw:preview+(spillFailed?'\n[... truncated; log unavailable ...]\n':marker)+tail
+    const progress=()=>({task_id:id,status:'running',output:formatPreview(),truncated:spilled,...location()})
     const done=new Promise<any>((resolve,reject)=>{
       const stop=()=>killTree(child)
       const timer=setTimeout(()=>{timedOut=true;stop()},shellTimeout(input))
@@ -105,14 +117,19 @@ export class Jobs {
       for(const stream of [child.stdout,child.stderr]){
         stream.setEncoding('utf8')
         stream.on('data',(data:string)=>{
+          data=data.replaceAll('\0','\\0')
           try{
-            if(!spilled&&size+data.length>l.length){save(file,raw);raw='';spilled=true}
-            if(spilled)save(file,data,true)
-            else raw+=data
-            if(size<headLimit)preview+=data.slice(0,headLimit-size)
-            if(tailLimit>0)tail=(tail+data).slice(-tailLimit)
-            size+=data.length
-          }catch(e){problem=e;stop()}
+            if(!spilled&&size+data.length>l.length){
+              spilled=true
+              if(input.run_in_background&&(!s.persistent||process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY==='1'))this.ephemeral.add(file)
+              save(file,raw);raw=''
+            }
+            if(!spilled)raw+=data
+            else if(!spillFailed)save(file,data,true)
+          }catch{spillFailed=true}
+          if(size<headLimit)preview+=data.slice(0,headLimit-size)
+          if(tailLimit>0)tail=(tail+data).slice(-tailLimit)
+          size+=data.length
         })
       }
       child.on('error',e=>{problem=e})
@@ -121,10 +138,10 @@ export class Jobs {
         signal?.removeEventListener('abort',stop)
         this.active.delete(id)
         let persistedOutputSize
-        if(spilled)try{persistedOutputSize=fs.statSync(file).size}catch(e){problem??=e}
+        if(spilled&&!spillFailed)try{persistedOutputSize=fs.statSync(file).size}catch{spillFailed=true}
         const result={id,task_id:id,status:stopped?'stopped':timedOut?'timed_out':code===0?'completed':'failed',code,shell:kind,interpreter,timedOut,output:formatPreview(),truncated:spilled,
           ...(kind==='cmd'?{diagnostic:'PowerShell is unavailable. Using cmd.exe syntax.'}:{}),
-          ...(spilled?{persistedOutputPath:file,persistedOutputSize,hint:'Use Read with offset and limit to inspect the full output.'}:{})}
+          ...location(),...(spilled&&!spillFailed?{persistedOutputSize,hint:'Use Read with offset and limit to inspect the full output.'}:{})}
         if(input.run_in_background)this.completed.set(id,problem?{error:problem.message}:result)
         problem?reject(problem):resolve(result)
       })
@@ -167,5 +184,9 @@ export class Jobs {
     else job.stop()
     return job.done
   }
-  async close(){await Promise.allSettled([...this.active.keys()].map(id=>this.stop(id)))}
+  async close(){
+    await Promise.allSettled([...this.active.keys()].map(id=>this.stop(id)))
+    for(const file of this.ephemeral)try{fs.unlinkSync(file)}catch{}
+    this.ephemeral.clear()
+  }
 }

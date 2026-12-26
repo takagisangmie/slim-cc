@@ -9,6 +9,8 @@ import {redact,safeJSON,streamBoundary} from './guardrails.ts'
 import {palette} from './terminal.ts'
 import {skillList} from './skills.ts'
 import {managePlugin} from './plugins.ts'
+import {modelDefaults,modelName} from './models.ts'
+import {ruleWarnings} from './config.ts'
 import {agents} from '../tools/tasks.ts'
 import type {Loop} from './loop.ts'
 
@@ -95,7 +97,13 @@ export async function inlineFiles(loop:Loop,prompt:string,images:any[]=[],attach
   const files=new Set<string>()
   for(const match of prompt.matchAll(/(?:^|\s)@(?:"([^"]+)"|([^\s,;]+))/g))files.add(match[1]||match[2])
   for(const file_path of files){
-    const block=await local(loop,'Read',{file_path})
+    let block
+    try{block=await local(loop,'Read',{file_path})}
+    catch(e:any){
+      if(!/Damaged PNG|Image signature/.test(e.message))throw e
+      prompt+='\n[Skipped invalid image: '+file_path+']'
+      continue
+    }
     if(block.type==='image'){
       images.push(block)
       attachments.push({type:'image',path:file_path,media_type:block.source.media_type})
@@ -171,8 +179,11 @@ function copyClipboard(text:string){
   try{
     const write=(exe:string,args:string[],input:string|Buffer)=>spawnSync(exe,args,
       {input,stdio:['pipe','ignore','ignore'],windowsHide:true,timeout:5000}).status===0
-    if(process.platform!=='win32')return process.platform==='darwin'
-      ?write('pbcopy',[],text):write('xclip',['-selection','clipboard'],text)
+    if(process.platform==='darwin')return write('pbcopy',[],text)
+    if(process.platform!=='win32'){
+      if(process.env.WAYLAND_DISPLAY&&write('wl-copy',['--type','text/plain;charset=utf-8'],text))return true
+      return write('xclip',['-selection','clipboard'],text)
+    }
     // clip.exe otherwise decodes piped bytes using the console code page.
     const input=Buffer.concat([Buffer.from([0xff,0xfe]),Buffer.from(text,'utf16le')])
     const system=path.join(process.env.SystemRoot||'C:\\Windows','System32')
@@ -207,6 +218,7 @@ export async function command(loop:Loop,entry:string,print:Function){
     case '/branches':print({worktree:s.cwd,current:s.id,parent:s.state.parent,sessions:sessions(s.cwd)});break
     case '/fork':{
       loop.persist()
+      loop.resetScheduled()
       s.branch(s.id,arg||undefined)
       o.sessionId=s.id
       loop.grants.clear()
@@ -229,8 +241,10 @@ export async function command(loop:Loop,entry:string,print:Function){
     }
     case '/memory':print({files:o.snapshot.files,memory:o.snapshot.memory});break
     case '/diff':print(palette(o.outputFormat).diff(repositoryDiff(s,o.roots)));break
+    case '/new':
     case '/clear':
       loop.persist()
+      loop.resetScheduled()
       s.clear()
       o.sessionId=s.id
       loop.grants.clear()
@@ -251,7 +265,7 @@ export async function command(loop:Loop,entry:string,print:Function){
       break
     }
     case '/effort':{
-      if(!arg)print({effort:o.effort||'auto'})
+      if(!arg)print({effort:o.effort||modelDefaults(modelName(loop.provider.model,o)).effort||'auto'})
       else if(arg==='auto'||arg==='unset'){delete o.effort;loop.hooks.effort=undefined;print({effort:'auto'})}
       else{const lvl=effortLevel(arg);if(!lvl)throw Error('Expected low|medium|high|xhigh|max|auto|unset');o.effort=lvl;loop.hooks.effort=lvl;print({effort:lvl})}
       break
@@ -296,7 +310,7 @@ export async function command(loop:Loop,entry:string,print:Function){
         o.permissions.allow=o.permissions.allow.filter((r:string)=>r!==rule)
         o.permissions.deny=o.permissions.deny.filter((r:string)=>r!==rule)
       }else throw Error('Use /allowed-tools [add|deny|remove <rule>]')
-      print({allow:o.permissions.allow,deny:o.permissions.deny})
+      print({allow:o.permissions.allow,deny:o.permissions.deny,warnings:ruleWarnings(o.permissions)})
       break
     }
     case '/autocompact':{
@@ -365,7 +379,14 @@ export async function command(loop:Loop,entry:string,print:Function){
     }
     case '/rewind':
       if(o.mode==='plan'||o.readonly)throw Error('Denied: read-only mode')
-      print(s.rewind(o.roots,arg?Number(arg):1));break
+      {
+        const count=arg?Number(arg):1
+        const plan=s.checkpoints.at(-count)?.mode==='plan'
+        const result=s.rewind(o.roots,count)
+        if(plan)loop.setMode('plan')
+        print(result)
+      }
+      break
     default:return false
   }
   return true

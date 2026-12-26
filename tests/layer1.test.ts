@@ -31,7 +31,8 @@ import {OpenAIResponses} from '../src/providers/responses.ts'
 import {resolveAuth} from '../src/core/auth.ts'
 import {Hooks} from '../src/core/hooks.ts'
 import {TaskGraph,worktree} from '../src/tools/tasks.ts'
-import {modelIdleMs,sha,save,childEnv,available,executable} from '../src/core/shared.ts'
+import {modelIdleMs,sha,save,childEnv,available,executable,atomicWrite} from '../src/core/shared.ts'
+import {modelDefaults,modelName} from '../src/core/models.ts'
 
 const win=process.platform==='win32'
 const root=path.resolve(import.meta.dirname,'..')
@@ -791,11 +792,17 @@ test('background subagent cap uses memory defaults, overrides, immediate reserva
   const l=loop(t,{provider,mode:'bypassPermissions',agents:{worker:{background:true}}})
   const input={subagent_type:'worker',prompt:'pending'}
   const first=await l.delegate(input)
-  const rejected=await l.tool(use('Agent',{prompt:'other',run_in_background:true}))
-  assert.ok(rejected.is_error)
-  assert.match(rejected.content,/subagent limit reached \(1\)/)
+  const queued=await l.tool(use('Agent',{prompt:'other',run_in_background:true}))
+  assert.ok(!queued.is_error)
+  assert.equal(l.concurrency.waiting.length,1)
   assert.equal((await l.tools.jobs.stop(first.task_id)).status,'stopped')
+  assert.equal(l.concurrency.active,1)
+  assert.equal(l.concurrency.waiting.length,0)
+  const third=await l.delegate(input)
+  l.stopAgents()
+  for(const id of [JSON.parse(queued.content).task_id,third.task_id])assert.equal((await l.tools.jobs.output(id)).status,'stopped')
   assert.equal(l.concurrency.active,0)
+  assert.equal(l.concurrency.waiting.length,0)
   const second=await l.delegate(input)
   assert.notEqual(second.task_id,first.task_id)
   await l.close()
@@ -1595,7 +1602,7 @@ test('instruction traversal stops at the nearest repository and otherwise uses o
   assert.doesNotMatch(nested,/unrelated/)
 })
 
-const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO6Ls0kAAAAASUVORK5CYII='
+const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='
 const jpeg=Buffer.from([255,216,255,224,0,16,74,70,73,70,0,1,255,217]).toString('base64')
 test('image Read validates signatures, size and extensions for PNG, JPEG, GIF and WebP',async t=>{
   const s=new Session({cwd:tmp(t)})
@@ -2303,7 +2310,7 @@ test('v9 Plugins, built-in skills, new CLI flags/subcommands, btw, copy, rename,
     "const cp=require('node:child_process'), original=cp.spawnSync",
     "cp.spawnSync=(file,args,opts)=>{",
     "  const name=require('node:path').basename(file).toLowerCase()",
-    "  if(['clip.exe','pbcopy','xclip'].includes(name)){",
+    "  if(['clip.exe','pbcopy','xclip','wl-copy'].includes(name)){",
     "    require('node:fs').writeFileSync('clipboard.bin',opts.input);return {status:0}",
     "  }",
     "  if(name==='powershell.exe'&&args.at(-1)?.includes('Get-Clipboard'))return {status:0}",
@@ -2552,6 +2559,190 @@ test('out-of-project state permits only Read of this session’s tool logs, stil
   assert.equal(access('Read',path.join(s.cwd,'.clone','history.jsonl')),'deny')
 })
 localCases(()=>[process.execPath,path.join(root,'src/cli.ts')])
+test('358 aliases respect local pins and defaults, prompt hooks retry through configured fallback models',async t=>{
+  assert.equal(modelName('opus[1m]'),'claude-opus-5-6')
+  assert.equal(modelName('opusplan',{mode:'plan'}),'claude-opus-5-6')
+  assert.equal(modelName('opus',{auth:{provider:'openai'}}),'opus')
+  assert.equal(modelName('haiku',{availableModels:['eu.anthropic.claude-haiku-5-5']}),'eu.anthropic.claude-haiku-5-5')
+  assert.equal(modelName('sonnet',{availableModels:['other','claude-sonnet-5-5'],enforceAvailableModels:true}),'claude-sonnet-5-5')
+  assert.deepEqual(modelDefaults('claude-opus-5-6'),{input:4,output:20,effort:'medium'})
+  const o=await mock(t,error('model_blocked'),error('model_not_found'),message(say('{"ok":true}')),ok)
+  const l=loop(t,{...o,fallbackModel:['v2','v1'],hooks:{UserPromptSubmit:[{type:'prompt',model:'unknown',prompt:'check $ARGUMENTS'}]}})
+  assert.equal(await l.turn('hi'),'done')
+  assert.deepEqual(o.requests.map(x=>x.body.model),['unknown','v2','v1',o.model])
+  assert.equal(new Set(o.requests.map(x=>x.headers['x-claude-code-session-id'])).size,1)
+})
+test('358 terminal shortcuts keep queued commands, drafts and history separate',async t=>{
+  const keys:string[]=[],drafts:string[]=[]
+  const burst=consoleKeys(v=>keys.push(v),v=>drafts.push(v),()=>true)
+  burst.feed('/clear\r\nnext\r\n')
+  burst.flush()
+  assert.deepEqual(keys,['/clear\rnext\r'])
+  assert.deepEqual(drafts,[])
+  const input:any=new PassThrough(),output=new PassThrough(),changes:number[]=[]
+  input.setRawMode=(v:boolean)=>input.isRaw=v
+  const terminal=terminalInput(tmp(t),[],()=>{},input,output,n=>{changes.push(n);return 'ok'})
+  t.after(terminal.close)
+  const ask=()=>terminal.question('> ',AbortSignal.timeout(3000),true)
+  const one=ask()
+  input.write('\x1b[1;2A\x1b[1;2B\x18=\x18-\x18\x0bfirst\r/clear\rnext\r')
+  assert.equal(await one,'first')
+  assert.deepEqual(changes,[1,-1,1,-1,0])
+  assert.equal(await ask(),'/clear')
+  assert.equal(await ask(),'next')
+  const last=ask()
+  input.write('\x1b[A\r')
+  assert.equal(await last,'next')
+})
+test('358 auto resolves literal Windows Git Bash targets without authorizing unreviewed or protected paths',t=>{
+  const cwd=tmp(t),command='cd out && rm -rf *'
+  save(path.join(cwd,'out','bundle.js'),'asset')
+  const check=(command:string,permissions:any={})=>permission('Bash',{command},{cwd,platform:'win32',mode:'auto',permissions}).action
+  assert.equal(check(command),'ask')
+  assert.equal(check(command,{allow:['Bash('+command+')']}),'allow')
+  assert.equal(check(command,{deny:['Bash(rm *)']}),'deny')
+  assert.equal(check(command,{allow:['Bash'],deny:['Edit(./out/**)']}),'ask')
+  assert.equal(check('cd ../out && rm -rf *',{allow:['Bash']}),'ask')
+  assert.equal(check('cd out && cat bundle.js'),'allow')
+  assert.equal(check('cd out && cat bundle.js',{deny:['Read(./out/**)']}),'deny')
+  assert.equal(check("sed -n '$p' out/bundle.js"),'allow')
+  assert.equal(check('cp out/bundle.js new.js'),'allow')
+  assert.equal(check('cp out/bundle.js new.js',{deny:['Read(./out/**)']}),'deny')
+  assert.equal(check("sed -n '/foo/p' out/bundle.js; echo unexpected"),'ask')
+  const sandbox={enabled:true,windows:{backend:'mxc'},filesystem:{ask:['./private']}}
+  assert.equal(permission('PowerShell',{command:'dir'},{cwd,platform:'win32',mode:'auto',sandbox,mxcRunner:()=>{}}).action,'ask')
+  assert.equal(fs.readFileSync(path.join(cwd,'out','bundle.js'),'utf8'),'asset')
+})
+test('358 failed atomic saves preserve bytes, session failures warn once and hooks still run',async t=>{
+  const cwd=tmp(t),file=path.join(cwd,'saved.txt'),events:string[]=[]
+  save(file,'original')
+  assert.throws(()=>atomicWrite(file,'replacement',()=>{throw Error('ENOSPC')}),/ENOSPC/)
+  assert.equal(fs.readFileSync(file,'utf8'),'original')
+  assert.deepEqual(fs.readdirSync(cwd),['saved.txt'])
+  const record=(e:any)=>{events.push(e.hook_event_name)}
+  const l=loop(t,{cwd,noSessionPersistence:false,mode:'acceptEdits',hooks:{SessionStart:[record],FileChanged:[record]}})
+  const warn=t.mock.method(console,'error',()=>{})
+  save(l.session.dir,'obstruction')
+  l.session.attach()
+  l.persist()
+  await l.start()
+  const result=await l.tool(use('Write',{file_path:'new.txt',content:'ok'}))
+  assert.equal(result.is_error,false)
+  assert.equal(l.session.persistent,false)
+  assert.ok(l.session.saveWarning.includes(l.session.dir))
+  assert.equal(warn.mock.calls.length,1)
+  assert.deepEqual(events,['SessionStart','FileChanged'])
+})
+test('358 goal boundaries, lease ownership, scheduler metadata and cancellation',t=>{
+  const l=loop(t,{noSessionPersistence:false}),s=l.session
+  s.attach();s.setGoal('目'.repeat(8000));s.beginTurn()
+  assert.throws(()=>s.setGoal('x'.repeat(8001)),/8000/)
+  assert.equal(new Session({cwd:s.cwd,resume:s.id}).goal,s.goal)
+  assert.ok(s.ownsTimers())
+  save(path.join(s.dir,'scheduler-owner'),'0')
+  assert.ok(!s.ownsTimers())
+  s.claim()
+  assert.ok(s.ownsTimers())
+  const jobs=l.tools.scheduler
+  jobs.create({prompt:'check',cron:'* * * * *'})
+  assert.equal(jobs.scheduleWakeup({prompt:'check'}).outsideLoop,false)
+  assert.equal(jobs.scheduleWakeup({prompt:'other'}).outsideLoop,true)
+  l.resetScheduled()
+  assert.equal(jobs.wakeups.size+jobs.jobs.size+jobs.timers.size,0)
+  s.clear();assert.equal(s.goal,undefined)
+})
+test('358 search interruption metadata and worktree lock and probe retries',async t=>{
+  const cwd=tmp(t)
+  for(const name of ['Glob','Grep']){
+    const result=await search(cwd,name,{pattern:'a'},{signal:AbortSignal.abort()})
+    assert.ok(result.timedOut&&result.stoppedByMessage&&result.truncated&&!result.countIsComplete)
+  }
+  let probes=0,removes=0
+  const tree=worktree(cwd,{gitCommand:(cmd:string,op:string)=>{
+    if(op==='--is-inside-work-tree'){
+      if(!probes++)throw Object.assign(Error('slow'),{code:'ETIMEDOUT'})
+      return 'true'
+    }
+    if(cmd==='worktree'&&op==='remove'&&!removes++)throw Error('index.lock busy')
+    return ''
+  }})
+  tree.remove()
+  assert.equal(probes,2);assert.equal(removes,2)
+})
+test('358 shell NUL, ephemeral output cleanup and unavailable spill path',async t=>{
+  const l=loop(t),s=l.session,jobs=l.tools.jobs
+  const name=win?'PowerShell':'Bash'
+  const result=await jobs.run(name,{command:win?'[Console]::Write("ok"+[char]0+"end")':"printf 'ok\\000end'"},s)
+  assert.equal(result.output,'ok\\0end')
+  const command=win?'Write-Output ("A"*33000)':"printf '%033000d' 1"
+  const handle=await jobs.run(name,{command,run_in_background:true},s)
+  const big=await jobs.output(handle.task_id)
+  assert.ok(fs.existsSync(big.persistedOutputPath))
+  await jobs.close()
+  assert.ok(!fs.existsSync(big.persistedOutputPath))
+  const blocked=path.join(s.cwd,'obstruction');save(blocked,'x')
+  const spill=await jobs.run(name,{command},{...s,dir:blocked})
+  assert.match(spill.warning,/could not be saved/)
+  assert.doesNotMatch(spill.output,/full output saved/)
+})
+test('358 invalid image selection leaves unflagged images intact, history remains immutable',async t=>{
+  const o=await mock(t,{status:400,error:{message:'messages.0.content.1: invalid image'}},ok)
+  const l=loop(t,o),images=['one','two'].map(data=>({type:'image',source:{type:'base64',media_type:'image/jpeg',data}}))
+  await l.turn('look',undefined,[],images)
+  assert.deepEqual(o.requests[1].body.messages[0].content.filter((b:any)=>b.type==='image').map((b:any)=>b.source),[images[1].source])
+  assert.deepEqual(l.session.messages[0].content.slice(1),images)
+})
+test('358 OpenAI Chat and Responses content filtering ends the request without retry',async t=>{
+  for(const [provider,json] of [['openai',{choices:[{message:{content:'{}'},finish_reason:'content_filter'}]}],
+    ['responses',{status:'incomplete',incomplete_details:{reason:'content_filter'},output:[]}]] as const){
+    const o=await mock(t,{json})
+    await assert.rejects(loop(t,{...o,provider,jsonSchema:{type:'object'}}).turn('review'),/content_filter/)
+    assert.equal(o.requests.length,1)
+  }
+})
+test('358 waiting for background work retains the first answer on interrupt and drops redundant wakeups',async t=>{
+  const l=loop(t,{print:true,provider:{model:'test',send:async()=>message(say('answer already generated'))}})
+  const jobs=l.tools.jobs
+  const scheduler=l.tools.scheduler
+  const pending=jobs.delegate(async signal=>new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason))))
+  t.mock.method(l,'start',async()=>{l.background.add(pending.task_id)})
+  const turn=l.turn('start')
+  await new Promise(resolve=>setImmediate(resolve))
+  l.interrupt()
+  await assert.rejects(turn,/abort/i)
+  assert.equal(l.interruptedReply,'answer already generated')
+  await jobs.stop(pending.task_id)
+  const finished=jobs.delegate(async()=>({result:'final'}))
+  l.background.add(finished.task_id)
+  scheduler.scheduleWakeup({prompt:'poll later',delaySeconds:3600})
+  assert.match(await l.backgroundResults(new AbortController().signal),/final/)
+  assert.equal(scheduler.wakeups.size,0)
+})
+test('358 auto fork isolates parent context and denied child calls report without workarounds',async t=>{
+  const o=await mock(t,ok)
+  const l=loop(t,{...o,mode:'auto'})
+  l.session.append({role:'user',content:[say('parent-only-secret')]})
+  await l.runAgent({prompt:'inspect'},'fork',{tools:['Read','Glob','Grep']})
+  assert.doesNotMatch(JSON.stringify(o.requests[0].body.messages),/parent-only-secret/)
+  const child=loop(t,{depth:1,mode:'plan'})
+  const denial=await child.tool(use('Write',{file_path:'no.txt',content:'no'}))
+  assert.ok(denial.is_error)
+  assert.match(denial.content,/Do not retry/)
+})
+test('358 a live session warns a second window and detaches its lease on close',async t=>{
+  const l=loop(t,{noSessionPersistence:false})
+  l.session.attach();l.persist()
+  const file=path.join(l.session.dir,'active-'+process.pid)
+  assert.ok(fs.existsSync(file))
+  save(path.join(l.session.dir,'active-'+process.ppid),'')
+  const warn=t.mock.method(console,'error',()=>{})
+  const second=new Session({cwd:l.session.cwd,resume:l.session.id})
+  second.attach()
+  assert.match(String(warn.mock.calls[0].arguments[0]),/another terminal/)
+  second.detach()
+  await l.close()
+  assert.ok(!fs.existsSync(file))
+})
 test('353 MCP named deny and ask match globs across slashes and never grant parameter-level allows',t=>{
   const cwd=tmp(t),name='mcp__git__hub__create',input={repo:'acme/widgets',team:'t3',draft:false}
   const rule=(p:string)=>name+'('+p+')'

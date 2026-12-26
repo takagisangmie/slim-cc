@@ -1,8 +1,9 @@
 import fs from 'node:fs'
 import {isUtf8} from 'node:buffer'
+import {crc32,inflateSync} from 'node:zlib'
 import path from 'node:path'
 import {changeSummary} from '../core/diff.ts'
-import {sha,canonical,positive} from '../core/shared.ts'
+import {sha,canonical,positive,atomicWrite} from '../core/shared.ts'
 import type {Session} from '../core/session.ts'
 
 export const target=(cwd:string,input:any)=>canonical(path.resolve(cwd,input.file_path??input.path??input.notebook_path??'.'))
@@ -12,6 +13,23 @@ function baseline(file:string,content:string,isPartialView=false){
 }
 const imageTypes=new Map([['.png','png'],['.jpg','jpeg'],['.jpeg','jpeg'],['.gif','gif'],['.webp','webp']])
 const imageLimit=5*1024*1024
+function checkPNG(data:Buffer){
+  const parts:Buffer[]=[]
+  const invalid=()=>Error('Damaged PNG: invalid chunk, checksum or pixel stream')
+  for(let p=8;p+12<=data.length;){
+    const n=data.readUInt32BE(p),end=p+8+n
+    const tag=data.toString('latin1',p+4,p+8)
+    if(end+4>data.length||crc32(data.subarray(p+4,end))!==data.readUInt32BE(end))throw invalid()
+    if(p===8&&(tag!=='IHDR'||n!==13||!data.readUInt32BE(p+8)||!data.readUInt32BE(p+12)))throw invalid()
+    if(tag==='IDAT')parts.push(data.subarray(p+8,end))
+    if(tag==='IEND'&&n===0&&parts.length){
+      try{if(inflateSync(Buffer.concat(parts),{maxOutputLength:128*1024*1024}).length)return}catch{}
+      throw invalid()
+    }
+    p=end+4
+  }
+  throw invalid()
+}
 function imageBlock(bytes:Buffer,format:string){
   if(bytes.length>imageLimit)throw Error('Image exceeds 5 MiB limit')
   const signature=bytes.subarray(0,12).toString('latin1')
@@ -20,6 +38,7 @@ function imageBlock(bytes:Buffer,format:string){
     format==='gif'?/^GIF8[79]a/.test(signature):
     signature.startsWith('RIFF')&&signature.slice(8)==='WEBP'
   if(!valid)throw Error('Image signature does not match file extension')
+  if(format==='png')checkPNG(bytes)
   return {type:'image',source:{type:'base64',media_type:'image/'+format,data:bytes.toString('base64')}}
 }
 export function streamImage(block:any){
@@ -94,9 +113,12 @@ export async function fileTool(s:Session,name:string,i:any){
     next=parts.join(replacement)
   }
   const patch=changeSummary(old,next)
-  s.snapshot(file,next)
   fs.mkdirSync(path.dirname(file),{recursive:true})
-  fs.writeFileSync(file,next)
+  atomicWrite(file,next,()=>{
+    if(s.readFileState.has(file))readBaseline(s,file)
+    else if(fs.existsSync(file))throw Error('stale_read')
+    return s.snapshot(file,next)
+  })
   s.readFileState.set(file,baseline(file,next))
   return {file,count,...patch}
 }
@@ -129,8 +151,7 @@ export async function notebookEdit(s:Session,i:any){
   }
   const next=JSON.stringify(nb,null,1)+'\n'
   const patch=changeSummary(old,next)
-  s.snapshot(file,next)
-  fs.writeFileSync(file,next)
+  atomicWrite(file,next,()=>{readBaseline(s,file);return s.snapshot(file,next)})
   s.readFileState.set(file,baseline(file,next))
   return {file,edit_mode:mode,cell_id:i.cell_id,...patch}
 }
@@ -140,19 +161,19 @@ const types:Record<string,string[]>={
   go:['go'],java:['java'],rb:['rb'],php:['php'],sh:['sh','bash','zsh'],html:['html','htm'],css:['css','scss','less'],
   xml:['xml'],toml:['toml'],sql:['sql'],kt:['kt','kts'],swift:['swift']
 }
-export async function search(cwd:string,name:string,i:any){
+export async function search(cwd:string,name:string,i:any,options:{canRead?:(file:string)=>boolean,signal?:AbortSignal}={}){
   const base=target(cwd,i),started=Date.now(),limit=i.head_limit===0?Infinity:positive(i.head_limit,100),offset=positive(i.offset,0)
   const mode=i.output_mode??'files_with_matches'
   if(!['content','count','files_with_matches'].includes(mode))throw Error('Invalid output_mode')
   const flags=(i['-i']||i.ignore_case?'i':'')+(i.multiline?'gms':i['-o']?'g':'')
   const results:any[]=[],pattern=name==='Grep'?new RegExp(i.pattern,flags):null
   let timedOut=false
-  const expired=()=>timedOut||=(Date.now()-started>positive(i.timeout,10000))
+  const expired=()=>timedOut||=(!!options.signal?.aborted||Date.now()-started>positive(i.timeout,10000))
   const full=()=>results.length>offset+limit||expired()
   async function walk(file:string){
     if(full())return
     const st=await fs.promises.lstat(file)
-    if(st.isSymbolicLink())return
+    if(st.isSymbolicLink()||options.canRead&&!options.canRead(file))return
     if(st.isDirectory()){
       for(const f of (await fs.promises.readdir(file)).sort()){
         if(full())break
@@ -196,6 +217,8 @@ export async function search(cwd:string,name:string,i:any){
     if(count&&mode==='count')results.push({file,count})
   }
   await walk(base)
-  return {results:results.slice(offset,offset+limit),truncated:results.length>offset+limit,
+  expired()
+  return {results:results.slice(offset,offset+limit),truncated:timedOut||results.length>offset+limit,
+    ...(options.signal?.aborted?{stoppedByMessage:true}:{}),
     countIsComplete:!timedOut&&results.length<=offset+limit,appliedLimit:Number.isFinite(limit)?limit:0,appliedOffset:offset,timedOut}
 }
