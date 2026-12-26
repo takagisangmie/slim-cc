@@ -69,8 +69,13 @@ export function canonical(p:string):string {
   p=path.resolve(p)
   try { return fs.realpathSync.native(p) }
   catch(e:any){
-    if(e.code!=='ENOENT'||path.dirname(p)===p||fs.lstatSync(p,{throwIfNoEntry:false})) throw e
-    return path.join(canonical(path.dirname(p)),path.basename(p))
+    if(path.dirname(p)===p) throw e
+    if(e.code==='ENOENT'){
+      if(fs.lstatSync(p,{throwIfNoEntry:false})) throw e
+      return path.join(canonical(path.dirname(p)),path.basename(p))
+    }
+    if(e.code==='ENOTDIR') return path.join(canonical(path.dirname(p)),path.basename(p))
+    throw e
   }
 }
 export function inside(root:string,p:string){
